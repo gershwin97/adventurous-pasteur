@@ -526,3 +526,40 @@ body {
 @keyframes fill {
   100% { box-shadow: inset 0px 0px 0px 30px var(--success); }
 }
+
+/* Dual-signature ceremony additions */
+.helper-text { font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 12px 0; }
+.info-text {
+  background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25);
+  color: #a7f3d0; padding: 12px; border-radius: 10px; font-size: 13px;
+  margin-top: 16px; text-align: center;
+}
+.recovery-box {
+  margin-top: 20px; padding: 16px; border: 1px dashed var(--border-color);
+  border-radius: 12px; background: rgba(255, 255, 255, 0.02);
+}
+.stage-list { list-style: none; display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; }
+.stage {
+  display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px;
+  background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border-color); border-radius: 12px;
+}
+.stage .status-dot { margin-top: 5px; flex: none; }
+.stage strong { display: block; font-size: 14px; }
+.stage-detail { display: block; font-size: 12px; color: var(--text-secondary); margin-top: 2px; line-height: 1.4; }
+.match-code-box {
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 14px; margin-bottom: 20px; border: 1px dashed rgba(16, 185, 129, 0.4);
+  border-radius: 12px; background: rgba(16, 185, 129, 0.05);
+}
+.match-code-label { font-size: 11px; font-weight: bold; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; text-align: center; }
+#match-code { font-size: 44px; font-family: 'JetBrains Mono', monospace; letter-spacing: 8px; color: var(--success); line-height: 1.1; }
+.recovery-code-display {
+  text-align: center; padding: 20px; margin-bottom: 16px;
+  border: 1px dashed rgba(245, 158, 11, 0.5); border-radius: 12px;
+  background: rgba(245, 158, 11, 0.06);
+}
+.recovery-code-display code {
+  font-family: 'JetBrains Mono', monospace; font-size: 20px; color: var(--warning);
+  word-break: break-all; user-select: all;
+}
+.btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }

@@ -1,535 +1,678 @@
-// Relying Party Front-End Logic
+// Browser (relying-party page) for the dual-signature design.
+//
+// This page never authorizes anything itself: it asks the server for
+// WebAuthn options (which already carry hybrid hints/transports), shows the
+// session QR code + 2-digit match code, runs the cross-device passkey
+// ceremony so the phone completes it, and displays the result. The
+// authorized-device approval happens in the phone app (or, when the server
+// enables it, the software simulator) over the session WebSocket.
+'use strict';
+
 document.addEventListener('DOMContentLoaded', () => {
-  // DOM Elements
-  const authPanel = document.getElementById('auth-panel');
-  const ceremonyPanel = document.getElementById('ceremony-panel');
-  const dashboardPanel = document.getElementById('dashboard-panel');
-  
-  const usernameInput = document.getElementById('username');
-  const btnRegister = document.getElementById('btn-register');
-  const btnLogin = document.getElementById('btn-login');
-  const btnCancel = document.getElementById('btn-cancel');
-  const btnLogout = document.getElementById('btn-logout');
-  const btnCopyToken = document.getElementById('btn-copy-token');
-  
-  const bypassTokenCode = document.getElementById('bypass-token');
-  const consoleLogs = document.getElementById('console-logs');
-  const authError = document.getElementById('auth-error');
-  const userDisplay = document.getElementById('user-display');
-  const rpDisplay = document.getElementById('rp-display');
-  
-  const statusBrowser = document.getElementById('status-browser');
-  const statusMobile = document.getElementById('status-mobile');
-  const statusProximity = document.getElementById('status-proximity');
-  const proximityText = document.getElementById('proximity-text');
+  const $ = (id) => document.getElementById(id);
+  const panels = {
+    auth: $('auth-panel'),
+    ceremony: $('ceremony-panel'),
+    recoveryCode: $('recovery-code-panel'),
+    dashboard: $('dashboard-panel'),
+  };
+  const usernameInput = $('username');
+  const ipSelect = $('ip-select');
+  const consoleLogs = $('console-logs');
 
-  // State Variables
-  let activeSessionId = null;
-  let activePsk = null;
-  let activeTokenHash = null;
-  let ws = null;
-  let serverConfig = null; // Fetched from backend: { localIp, port }
-  let ceremonyType = null; // 'registration' or 'login'
-  let pendingFidoOptions = null; // Saved options to encrypt and send after BLE check
+  // Explicit, user-facing text for every error code in the design/contract.
+  const ERROR_MESSAGES = {
+    NO_AUTHORIZED_DEVICE:
+      'No authorized device is bound to this account, so sign-in is refused. ' +
+      'A synced passkey alone is not enough — register (or recover) to bind an authorized device.',
+    DEVICE_APPROVAL_REQUIRED:
+      'Waiting for approval from your authorized device. Scan the QR code with the phone app and approve there.',
+    DEVICE_APPROVAL_TIMEOUT:
+      'Your authorized device did not approve in time. Start again and approve on the phone promptly.',
+    DEVICE_REVOKED:
+      'The authorized device for this account has been revoked. Recover with your recovery code to bind a new device.',
+    DEVICE_SIGNATURE_INVALID:
+      'The authorized-device signature was rejected by the server. Make sure you approve with the bound device and try again.',
+    MATCH_CODE_MISMATCH:
+      'The match code selected on the phone did not match the code shown here. Start again and select the same 2-digit code.',
+    RECOVERY_CODE_INVALID:
+      'That recovery code is not valid for this account. Check the code you saved at registration and try again.',
+    SESSION_EXPIRED:
+      'This session expired (sessions last 120 seconds). Start again.',
+    ATTESTATION_INVALID:
+      'The phone could not prove it is a genuine device running the genuine app, so the server rejected it.',
+    PASSKEY_VERIFICATION_FAILED:
+      'The passkey step failed verification on the server. Start again and complete the passkey step on your phone.',
+    AUTH_REQUIRED:
+      'You need to be signed in to do that. Sign in first.',
+  };
 
-  // Check for Secure Context / Crypto API Availability
-  const secureWarning = document.getElementById('secure-context-warning');
-  const isSecureContext = window.crypto && window.crypto.subtle;
-  if (!isSecureContext) {
-    if (secureWarning) {
-      secureWarning.classList.remove('hidden');
-      
-      // Dynamically set current URL/port suggestions
-      const port = window.location.port || '3000';
-      const bypassCode = document.getElementById('current-origin-bypass');
-      if (bypassCode) {
-        bypassCode.textContent = `http://${window.location.hostname}:${port}`;
-      }
-      const suggestedLink = document.getElementById('suggested-link');
-      if (suggestedLink) {
-        suggestedLink.href = `http://127.0.0.1:${port}`;
-        suggestedLink.textContent = `http://127.0.0.1:${port}`;
-      }
-    }
-    
-    // Disable action buttons
-    btnRegister.disabled = true;
-    btnLogin.disabled = true;
-    btnRegister.style.opacity = '0.5';
-    btnRegister.style.cursor = 'not-allowed';
-    btnLogin.style.opacity = '0.5';
-    btnLogin.style.cursor = 'not-allowed';
+  function describeError(errorCode, serverMessage) {
+    const known = errorCode && ERROR_MESSAGES[errorCode];
+    if (known) return `${known} (${errorCode})`;
+    if (serverMessage) return errorCode ? `${serverMessage} (${errorCode})` : serverMessage;
+    return errorCode ? `Request failed (${errorCode}).` : 'Request failed.';
   }
 
-  // 1. Fetch server config on load
-  const ipSelect = document.getElementById('ip-select');
-
-  fetch('/api/config')
-    .then(res => res.json())
-    .then(config => {
-      serverConfig = config;
-      populateIpSelect(config);
-      
-      // Dynamically update the LAN IP suggestion in the warning banner
-      const detectedLanIp = document.getElementById('detected-lan-ip');
-      if (detectedLanIp && config.ipAddresses && config.ipAddresses.length > 0) {
-        const enIp = config.ipAddresses.find(ip => ip.name.startsWith('en')) || config.ipAddresses[0];
-        detectedLanIp.textContent = enIp.address;
-      }
-    })
-    .catch(err => {
-      showError('Failed to fetch server IP configuration. Is backend running?');
-    });
-
-  function populateIpSelect(config) {
-    ipSelect.innerHTML = '';
-    
-    // Add dynamically detected IPs from the server
-    if (config.ipAddresses && config.ipAddresses.length > 0) {
-      config.ipAddresses.forEach(ip => {
-        const option = document.createElement('option');
-        option.value = ip.address;
-        option.textContent = `${ip.address} (${ip.name})`;
-        ipSelect.appendChild(option);
-      });
-    }
-    
-    // Add localhost fallback
-    const localhostOption = document.createElement('option');
-    localhostOption.value = '127.0.0.1';
-    localhostOption.textContent = '127.0.0.1 (localhost)';
-    ipSelect.appendChild(localhostOption);
-    
-    // Determine default selected IP based on the browser's URL address
-    const currentHost = window.location.hostname;
-    let foundDefault = false;
-    for (let i = 0; i < ipSelect.options.length; i++) {
-      if (ipSelect.options[i].value === currentHost) {
-        ipSelect.selectedIndex = i;
-        foundDefault = true;
-        break;
-      }
-    }
-    
-    // Fallback: If current host is localhost/127.0.0.1 and we have a Wi-Fi or Ethernet IP, select it
-    if (!foundDefault && (currentHost === 'localhost' || currentHost === '127.0.0.1')) {
-      const enIndex = config.ipAddresses.findIndex(ip => ip.name.startsWith('en'));
-      if (enIndex !== -1) {
-        ipSelect.selectedIndex = enIndex;
-      } else if (config.ipAddresses.length > 0) {
-        ipSelect.selectedIndex = 0;
-      }
-    }
-
-    logConsole('Config', `Server connection IP selected: ${ipSelect.value}:${config.port}`, 'system');
+  // ---- base64url <-> bytes (WebAuthn options/results use base64url) ----
+  function b64urlToBytes(value) {
+    const b64 = String(value).replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  function bytesToB64url(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
 
-  function renderQrAndToken(username) {
-    const hostIp = ipSelect.value || window.location.hostname;
-    const port = serverConfig ? serverConfig.port : window.location.port;
-    
-    // 1. Generate Bypass Session Token (SessionID:PSK:HostIP:Port:Username:CeremonyType)
-    const bypassToken = `${activeSessionId}:${activePsk}:${hostIp}:${port}:${username}:${ceremonyType}`;
-    bypassTokenCode.textContent = bypassToken;
-
-    // 2. Render QR Code (Contains tunnel URL & PSK)
-    const tunnelUrl = `ws://${hostIp}:${port}/tunnel/${activeSessionId}`;
-    const qrPayload = JSON.stringify({
-      sessionId: activeSessionId,
-      psk: activePsk,
-      tunnelUrl: tunnelUrl,
-      username: username,
-      type: ceremonyType
-    });
-
-    const canvas = document.getElementById('qr-canvas');
-    QRCode.toCanvas(canvas, qrPayload, { width: 220, margin: 1 }, (err) => {
-      if (err) {
-        console.error(err);
-        logConsole('QR', 'Error generating QR code canvas', 'error');
-      } else {
-        document.getElementById('qr-loading').style.display = 'none';
-      }
-    });
-  }
-
-  // --- Event Listeners ---
-
-  btnRegister.addEventListener('click', async () => {
-    const username = usernameInput.value.trim();
-    if (!username) return showError('Please enter a username');
-    hideError();
-    ceremonyType = 'registration';
-    
-    logConsole('Auth', `Requesting registration options for: ${username}...`, 'system');
-    try {
-      const res = await fetch(`/api/auth/register-options?username=${encodeURIComponent(username)}`);
-      if (!res.ok) throw new Error(await res.text());
-      pendingFidoOptions = await res.json();
-      
-      startCeremony(username);
-    } catch (err) {
-      showError(`Error: ${err.message}`);
+  // Convert the server's JSON publicKey options into the BufferSource form
+  // navigator.credentials expects. hints/transports and every other field
+  // are passed through exactly as the server sent them.
+  function toCredentialCreationOptions(publicKey) {
+    const options = { ...publicKey };
+    options.challenge = b64urlToBytes(publicKey.challenge);
+    if (publicKey.user && publicKey.user.id) {
+      options.user = { ...publicKey.user, id: b64urlToBytes(publicKey.user.id) };
     }
-  });
-
-  btnLogin.addEventListener('click', async () => {
-    const username = usernameInput.value.trim();
-    if (!username) return showError('Please enter a username');
-    hideError();
-    ceremonyType = 'login';
-
-    logConsole('Auth', `Requesting login options for: ${username}...`, 'system');
-    try {
-      const res = await fetch(`/api/auth/login-options?username=${encodeURIComponent(username)}`);
-      if (!res.ok) throw new Error(await res.text());
-      pendingFidoOptions = await res.json();
-
-      startCeremony(username);
-    } catch (err) {
-      showError(`Error: ${err.message}`);
-    }
-  });
-
-  btnCancel.addEventListener('click', () => {
-    logConsole('Ceremony', 'Ceremony cancelled by user.', 'warning');
-    cancelCeremony();
-  });
-
-  btnLogout.addEventListener('click', () => {
-    logConsole('Auth', 'Logged out.', 'system');
-    showPanel(authPanel);
-    usernameInput.value = '';
-  });
-
-  btnCopyToken.addEventListener('click', () => {
-    navigator.clipboard.writeText(bypassTokenCode.textContent);
-    const originalText = btnCopyToken.textContent;
-    btnCopyToken.textContent = 'Copied!';
-    setTimeout(() => {
-      btnCopyToken.textContent = originalText;
-    }, 1500);
-  });
-
-  // --- Ceremony Flow & WebSockets ---
-
-  async function startCeremony(username) {
-    showPanel(ceremonyPanel);
-    document.getElementById('ceremony-title').textContent = ceremonyType === 'registration' ? 'Registering Passkey' : 'Logging In';
-    document.getElementById('qr-loading').style.display = 'flex';
-    clearLogs();
-
-    // Reset status dots
-    setStatusDot(statusBrowser, 'yellow');
-    setStatusDot(statusMobile, 'red');
-    setStatusDot(statusProximity, 'red');
-    proximityText.textContent = 'BLE Proximity';
-
-    // 1. Generate ephemeral session keys
-    activeSessionId = generateRandomHex(16);
-    activePsk = generateRandomHex(32);
-    activeTokenHash = await calculateTokenHash(activeSessionId, activePsk);
-
-    // Derive 4-digit numeric verification code synchronously from activePsk
-    const verificationCode = String(parseInt(activePsk.substring(0, 8), 16) % 10000).padStart(4, '0');
-    const verificationCodeEl = document.getElementById('verification-code');
-    if (verificationCodeEl) {
-      verificationCodeEl.textContent = verificationCode;
-    }
-
-    // 2. Generate Bypass Session Token and QR Code dynamically based on selected IP
-    renderQrAndToken(username);
-
-    // Regenerate QR/token dynamically if user switches IP
-    ipSelect.onchange = () => {
-      renderQrAndToken(username);
-      logConsole('Config', `Regenerated QR code targeting IP: ${ipSelect.value}`, 'system');
-    };
-
-    logConsole('Crypto', `Session initialized. SessionID: ${activeSessionId.substring(0,8)}...`, 'crypto');
-    logConsole('Crypto', `Pre-Shared Key (PSK) generated client-side.`, 'crypto');
-
-    // 4. Establish WebSocket to signaling server
-    const localWsUrl = `ws://${window.location.host}/tunnel/${activeSessionId}?role=browser`;
-    ws = new WebSocket(localWsUrl);
-
-    ws.onopen = () => {
-      setStatusDot(statusBrowser, 'green');
-      logConsole('Tunnel', 'WebSocket connected to local signaling server.', 'system');
-      
-      // Start proximity scanning by sending hash
-      ws.send(JSON.stringify({
-        event: 'start-proximity',
-        tokenHash: activeTokenHash
+    if (Array.isArray(publicKey.excludeCredentials)) {
+      options.excludeCredentials = publicKey.excludeCredentials.map((cred) => ({
+        ...cred,
+        id: b64urlToBytes(cred.id),
       }));
-      setStatusDot(statusProximity, 'yellow');
-      proximityText.textContent = 'Scanning BLE...';
-      logConsole('Proximity', 'Swift BLE Scanner spawned on backend. Scanning CoreBluetooth...', 'system');
-    };
-
-    ws.onmessage = async (event) => {
-      let msg;
-      try {
-        msg = JSON.parse(event.data);
-      } catch (e) {
-        return;
-      }
-
-      // Proximity Verified
-      if (msg.event === 'proximity-verified') {
-        setStatusDot(statusProximity, 'green');
-        proximityText.textContent = msg.simulated ? 'Proximity Mocked' : `Proximity Verified (${msg.rssi} dBm)`;
-        logConsole('Proximity', msg.simulated ? 'BLE Proximity verification mocked (Simulator Bypass).' : `BLE Proximity verified! RSSI: ${msg.rssi} dBm. Device is nearby.`, 'success');
-      }
-
-      // Proximity Error/Timeout
-      if (msg.event === 'proximity-error') {
-        setStatusDot(statusProximity, 'red');
-        proximityText.textContent = 'BLE Error';
-        logConsole('Proximity', `Error: ${msg.error}`, 'error');
-      }
-
-      if (msg.event === 'proximity-timeout') {
-        setStatusDot(statusProximity, 'red');
-        proximityText.textContent = 'BLE Timeout';
-        logConsole('Proximity', 'BLE scanning timed out after 10s. Authenticator not found.', 'error');
-      }
-
-      // Peer connection status
-      if (msg.event === 'peer-status') {
-        setStatusDot(statusMobile, msg.mobileConnected ? 'green' : 'red');
-        if (msg.mobileConnected) {
-          logConsole('Tunnel', 'Mobile client connected to WebSocket tunnel.', 'system');
-          // Encrypt and send FIDO options immediately so mobile can show approval screen
-          encryptAndSendFidoOptions(username);
-        } else {
-          logConsole('Tunnel', 'Mobile client disconnected.', 'warning');
-        }
-      }
-
-      // Relay payload (Response from Authenticator)
-      if (msg.event === 'relay' || msg.ciphertext) {
-        logConsole('Crypto', 'Received encrypted response from authenticator. Decrypting...', 'crypto');
-        try {
-          const decryptedJson = await decryptMessage(msg, activePsk);
-          const responsePayload = JSON.parse(decryptedJson);
-          
-          logConsole('Crypto', 'Decryption successful. Submitting signature to Relying Party server...', 'success');
-          
-          if (ceremonyType === 'registration') {
-            submitRegistration(username, responsePayload);
-          } else {
-            submitAssertion(username, responsePayload);
-          }
-        } catch (err) {
-          logConsole('Crypto', `Decryption / processing error: ${err.message}`, 'error');
-        }
-      }
-    };
-
-    ws.onclose = () => {
-      setStatusDot(statusBrowser, 'red');
-      logConsole('Tunnel', 'WebSocket connection closed.', 'warning');
-    };
+    }
+    return options;
   }
-
-  async function encryptAndSendFidoOptions(username) {
-    logConsole('Crypto', `Encrypting WebAuthn options using AES-256-GCM...`, 'crypto');
-    try {
-      const payloadOptions = {
-        ...pendingFidoOptions,
-        username: username
-      };
-      const payloadString = JSON.stringify(payloadOptions);
-      const encrypted = await encryptMessage(payloadString, activePsk);
-      
-      logConsole('Tunnel', 'Sending encrypted payload to Authenticator over WebSocket...', 'system');
-      ws.send(JSON.stringify({
-        event: 'relay',
-        ...encrypted
+  function toCredentialRequestOptions(publicKey) {
+    const options = { ...publicKey };
+    options.challenge = b64urlToBytes(publicKey.challenge);
+    if (Array.isArray(publicKey.allowCredentials)) {
+      options.allowCredentials = publicKey.allowCredentials.map((cred) => ({
+        ...cred,
+        id: b64urlToBytes(cred.id),
       }));
-    } catch (err) {
-      logConsole('Crypto', `Encryption error: ${err.message}`, 'error');
     }
+    return options;
   }
 
-  async function submitRegistration(username, credential) {
-    try {
-      const res = await fetch('/api/auth/verify-registration', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, credential })
-      });
-      
-      const result = await res.json();
-      if (result.verified) {
-        logConsole('Auth', 'Passkey verified and registered successfully on Server!', 'success');
-        setTimeout(() => completeCeremony(username), 1000);
-      } else {
-        throw new Error(result.error || 'Server rejected passkey credentials');
-      }
-    } catch (err) {
-      logConsole('Auth', `Registration validation failed: ${err.message}`, 'error');
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ event: 'relay', error: err.message }));
-      }
-    }
-  }
-
-  async function submitAssertion(username, assertion) {
-    try {
-      const res = await fetch('/api/auth/verify-assertion', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, assertion })
-      });
-
-      const result = await res.json();
-      if (result.verified) {
-        logConsole('Auth', 'Passkey signature verified successfully! Authenticated.', 'success');
-        setTimeout(() => completeCeremony(username), 1000);
-      } else {
-        throw new Error(result.error || 'Server signature verification failed');
-      }
-    } catch (err) {
-      logConsole('Auth', `Login validation failed: ${err.message}`, 'error');
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ event: 'relay', error: err.message }));
-      }
-    }
-  }
-
-  function completeCeremony(username) {
-    cancelWebSocket();
-    userDisplay.textContent = username;
-    rpDisplay.textContent = window.location.hostname;
-    showPanel(dashboardPanel);
-  }
-
-  function cancelCeremony() {
-    cancelWebSocket();
-    showPanel(authPanel);
-  }
-
-  function cancelWebSocket() {
-    if (ws) {
-      ws.close();
-      ws = null;
-    }
-  }
-
-  // --- Helper Cryptography Functions (Web Crypto API) ---
-
-  async function getCryptoKey(pskHex) {
-    const rawKey = new Uint8Array(pskHex.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-    return await crypto.subtle.importKey(
-      'raw',
-      rawKey,
-      { name: 'AES-GCM' },
-      false,
-      ['encrypt', 'decrypt']
-    );
-  }
-
-  async function encryptMessage(plaintext, pskHex) {
-    const key = await getCryptoKey(pskHex);
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const encoder = new TextEncoder();
-    
-    const ciphertextBuffer = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: iv },
-      key,
-      encoder.encode(plaintext)
-    );
-    
-    const ciphertextArray = new Uint8Array(ciphertextBuffer);
-    const tagLength = 16;
-    const ciphertext = ciphertextArray.slice(0, ciphertextArray.length - tagLength);
-    const tag = ciphertextArray.slice(ciphertextArray.length - tagLength);
-    
-    return {
-      iv: bufToHex(iv),
-      tag: bufToHex(tag),
-      ciphertext: bufToHex(ciphertext)
+  function serializeCredential(credential) {
+    const response = credential.response;
+    const serialized = {
+      id: credential.id,
+      rawId: bytesToB64url(credential.rawId),
+      type: credential.type,
+      authenticatorAttachment: credential.authenticatorAttachment || null,
+      clientExtensionResults:
+        typeof credential.getClientExtensionResults === 'function'
+          ? credential.getClientExtensionResults()
+          : {},
+      response: {
+        clientDataJSON: bytesToB64url(response.clientDataJSON),
+      },
     };
+    if (response.attestationObject) {
+      serialized.response.attestationObject = bytesToB64url(response.attestationObject);
+      serialized.response.transports =
+        typeof response.getTransports === 'function' ? response.getTransports() : [];
+    }
+    if (response.authenticatorData) {
+      serialized.response.authenticatorData = bytesToB64url(response.authenticatorData);
+      serialized.response.signature = bytesToB64url(response.signature);
+      serialized.response.userHandle = response.userHandle
+        ? bytesToB64url(response.userHandle)
+        : null;
+    }
+    return serialized;
   }
 
-  async function decryptMessage(encrypted, pskHex) {
-    const key = await getCryptoKey(pskHex);
-    const iv = hexToBuf(encrypted.iv);
-    const tag = hexToBuf(encrypted.tag);
-    const ciphertext = hexToBuf(encrypted.ciphertext);
-    
-    const combined = new Uint8Array(ciphertext.length + tag.length);
-    combined.set(ciphertext, 0);
-    combined.set(tag, ciphertext.length);
-
-    const decryptedBuffer = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: iv },
-      key,
-      combined
-    );
-    
-    const decoder = new TextDecoder();
-    return decoder.decode(decryptedBuffer);
+  // ---- HTTP helper: error JSON is always {errorCode, error} ----
+  async function api(path, { method = 'GET', body } = {}) {
+    const res = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { /* non-JSON body */ }
+    return { ok: res.ok, status: res.status, data: data || {} };
   }
 
-  async function calculateTokenHash(sessionId, psk) {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(sessionId + psk);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-    const hashArray = Array.from(new Uint8Array(hashBuffer));
-    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  // ---- UI helpers ----
+  function showPanel(name) {
+    Object.entries(panels).forEach(([key, panel]) =>
+      panel.classList.toggle('hidden', key !== name));
   }
-
-  function generateRandomHex(bytesCount) {
-    const buffer = crypto.getRandomValues(new Uint8Array(bytesCount));
-    return bufToHex(buffer);
+  function setBox(id, text) {
+    const el = $(id);
+    el.textContent = text || '';
+    el.classList.toggle('hidden', !text);
   }
-
-  function bufToHex(buffer) {
-    return Array.from(buffer).map(b => b.toString(16).padStart(2, '0')).join('');
-  }
-
-  function hexToBuf(hexString) {
-    return new Uint8Array(hexString.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-  }
-
-  // --- UI Helpers ---
-
-  function showPanel(panel) {
-    authPanel.classList.add('hidden');
-    ceremonyPanel.classList.add('hidden');
-    dashboardPanel.classList.add('hidden');
-    panel.classList.remove('hidden');
-  }
-
-  function showError(msg) {
-    authError.textContent = msg;
-    authError.classList.remove('hidden');
-  }
-
-  function hideError() {
-    authError.classList.add('hidden');
-  }
-
-  function setStatusDot(dotElement, colorClass) {
-    dotElement.className = 'status-dot';
-    dotElement.classList.add(colorClass);
-  }
-
-  function clearLogs() {
-    consoleLogs.innerHTML = '';
-  }
-
   function logConsole(source, msg, type = 'system') {
     const line = document.createElement('div');
     line.className = `log-line ${type}`;
-    
-    const timestamp = new Date().toLocaleTimeString();
-    line.innerHTML = `[${timestamp}] <strong>${source}</strong>: ${msg}`;
-    
+    const strong = document.createElement('strong');
+    strong.textContent = source;
+    line.append(`[${new Date().toLocaleTimeString()}] `, strong, `: ${msg}`);
     consoleLogs.appendChild(line);
     consoleLogs.scrollTop = consoleLogs.scrollHeight;
   }
+  // stage state: 'pending' | 'active' | 'done' | 'error'
+  function setStage(stageId, state, detail) {
+    const el = $(stageId);
+    const dot = el.querySelector('.status-dot');
+    dot.className = 'status-dot ' +
+      ({ pending: 'red', active: 'yellow', done: 'green', error: 'red' }[state] || 'red');
+    if (detail) el.querySelector('.stage-detail').textContent = detail;
+  }
+
+  // ---- Ceremony state ----
+  let serverConfig = null;
+  let ceremony = null; // {type, username, sessionId, psk, completionToken, publicKey, matchCode, expiresAt}
+  let ws = null;
+  let pollTimer = null;
+  let expiryTimer = null;
+  let passkeyAbort = null;
+  let passkeyRunning = false;
+  let passkeyDone = false;
+  let deviceDone = false;
+  let finished = false;
+
+  const secure = window.isSecureContext && window.crypto && window.crypto.subtle &&
+    window.PublicKeyCredential;
+  if (!secure) {
+    $('secure-context-warning').classList.remove('hidden');
+    ['btn-login', 'btn-register', 'btn-recover'].forEach((id) => { $(id).disabled = true; });
+  }
+
+  // ---- Server config (QR host choices + simulator availability) ----
+  api('/api/config').then(({ ok, data }) => {
+    if (!ok) return;
+    serverConfig = data;
+    populateIpSelect(data);
+    if (data.simulatorEnabled) {
+      const note = $('simulator-note');
+      note.textContent =
+        'Developer simulator is enabled on this server: the session token shown during a ' +
+        'ceremony can be pasted into the simulator instead of using the phone app.';
+      note.classList.remove('hidden');
+    }
+  }).catch(() => { /* config is best-effort; QR falls back to page host */ });
+
+  function populateIpSelect(config) {
+    ipSelect.innerHTML = '';
+    const addresses = Array.isArray(config.ipAddresses) ? config.ipAddresses : [];
+    addresses.forEach((entry) => {
+      const option = document.createElement('option');
+      option.value = entry.address;
+      option.textContent = `${entry.address} (${entry.name})`;
+      ipSelect.appendChild(option);
+    });
+    const localhost = document.createElement('option');
+    localhost.value = '127.0.0.1';
+    localhost.textContent = '127.0.0.1 (localhost)';
+    ipSelect.appendChild(localhost);
+
+    const currentHost = window.location.hostname;
+    const match = [...ipSelect.options].findIndex((o) => o.value === currentHost);
+    if (match >= 0) {
+      ipSelect.selectedIndex = match;
+    } else if ((currentHost === 'localhost' || currentHost === '127.0.0.1') && addresses.length) {
+      const enIndex = addresses.findIndex((entry) => String(entry.name).startsWith('en'));
+      ipSelect.selectedIndex = enIndex >= 0 ? enIndex : 0;
+    }
+  }
+
+  function sessionToken() {
+    const host = ipSelect.value || window.location.hostname;
+    const port = (serverConfig && serverConfig.port) || window.location.port || '80';
+    // Contract QR token: sessionId:psk:host:port:username:ceremonyType
+    return `${ceremony.sessionId}:${ceremony.psk}:${host}:${port}:` +
+      `${ceremony.username}:${ceremony.type}`;
+  }
+
+  function renderQrAndToken() {
+    const token = sessionToken();
+    $('session-token').textContent = token;
+    $('qr-loading').style.display = 'flex';
+    QRCode.toCanvas($('qr-canvas'), token, { width: 220, margin: 1 }, (err) => {
+      if (err) {
+        logConsole('QR', 'Could not render the QR code; use the session token instead.', 'error');
+      } else {
+        $('qr-loading').style.display = 'none';
+      }
+    });
+  }
+  ipSelect.addEventListener('change', () => {
+    if (ceremony) {
+      renderQrAndToken();
+      logConsole('Config', `QR code regenerated for ${ipSelect.value}.`);
+    }
+  });
+
+  // ---- Starting ceremonies ----
+  async function startCeremony(type, optionsPath, body) {
+    setBox('auth-error', '');
+    setBox('auth-info', '');
+    let result;
+    try {
+      result = await api(optionsPath, { method: 'POST', body });
+    } catch (err) {
+      setBox('auth-error', 'Could not reach the server. Is the backend running?');
+      return;
+    }
+    if (!result.ok) {
+      const message = describeError(result.data.errorCode, result.data.error);
+      if (!panels.dashboard.classList.contains('hidden')) {
+        setBox('dashboard-error', message);
+      } else {
+        setBox('auth-error', message);
+      }
+      return;
+    }
+    const data = result.data;
+    ceremony = {
+      type: data.ceremonyType || type,
+      username: data.username || body.username,
+      sessionId: data.sessionId,
+      psk: data.psk,
+      completionToken: data.completionToken || null,
+      publicKey: data.publicKey,
+      matchCode: data.matchCode || null,
+      expiresAt: data.expiresAt || null,
+    };
+    passkeyRunning = false;
+    passkeyDone = false;
+    deviceDone = false;
+    finished = false;
+
+    const titles = {
+      register: 'Register passkey + authorized device',
+      recover: 'Recover: re-register passkey + authorized device',
+      login: 'Sign in',
+    };
+    $('ceremony-title').textContent = titles[ceremony.type] || 'Ceremony';
+    $('ceremony-subtitle').textContent = ceremony.type === 'login'
+      ? 'Complete the passkey step on your phone, then scan the QR code with the phone app, ' +
+        'select the match code shown here, and approve with your authorized device.'
+      : 'Complete the passkey registration on your phone, then scan the QR code with the ' +
+        'phone app to bind it as your one authorized device. Both halves must succeed.';
+    setBox('ceremony-error', '');
+    consoleLogs.innerHTML = '';
+    setStage('stage-passkey', 'pending', 'Not started');
+    setStage('stage-device', 'pending',
+      ceremony.type === 'login' ? 'Waiting for device approval' : 'Waiting for device binding');
+    setStage('stage-result', 'pending', 'Pending');
+    $('match-code-box').classList.toggle('hidden', !ceremony.matchCode);
+    if (ceremony.matchCode) $('match-code').textContent = ceremony.matchCode;
+    $('btn-passkey-step').disabled = false;
+    $('btn-passkey-step').textContent = 'Start passkey step on phone';
+    showPanel('ceremony');
+    renderQrAndToken();
+    startExpiryCountdown();
+    connectSessionSocket();
+    startPolling();
+    logConsole('Session', `${ceremony.type} session started for ${ceremony.username}.`);
+    // Design order: phone completes the passkey step first, then scans the
+    // session QR code in the app. The button remains for retry.
+    runPasskeyStep();
+  }
+
+  function startExpiryCountdown() {
+    clearInterval(expiryTimer);
+    const el = $('ceremony-expiry');
+    const tick = () => {
+      if (!ceremony || !ceremony.expiresAt) { el.textContent = ''; return; }
+      const remaining = Math.max(0, ceremony.expiresAt - Math.floor(Date.now() / 1000));
+      el.textContent = `Session expires in ${remaining}s.`;
+    };
+    tick();
+    expiryTimer = setInterval(tick, 1000);
+  }
+
+  // ---- Passkey step (cross-device; completed on the phone) ----
+  async function runPasskeyStep() {
+    if (!ceremony || passkeyRunning || passkeyDone || finished) return;
+    passkeyRunning = true;
+    $('btn-passkey-step').disabled = true;
+    setStage('stage-passkey', 'active', 'Follow the prompts to complete this on your phone…');
+    logConsole('Passkey', 'Requesting the cross-device passkey ceremony (phone completes it).');
+    passkeyAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    try {
+      let credential;
+      if (ceremony.type === 'login') {
+        credential = await navigator.credentials.get({
+          publicKey: toCredentialRequestOptions(ceremony.publicKey),
+          signal: passkeyAbort ? passkeyAbort.signal : undefined,
+        });
+      } else {
+        credential = await navigator.credentials.create({
+          publicKey: toCredentialCreationOptions(ceremony.publicKey),
+          signal: passkeyAbort ? passkeyAbort.signal : undefined,
+        });
+      }
+      if (!credential) throw new Error('No credential was returned.');
+      await submitPasskeyResult(credential);
+    } catch (err) {
+      if (finished) return;
+      const cancelled = err && (err.name === 'NotAllowedError' || err.name === 'AbortError');
+      setStage('stage-passkey', 'error',
+        cancelled ? 'Cancelled or timed out on the phone' : 'Passkey step failed');
+      logConsole('Passkey', cancelled
+        ? 'Passkey step was cancelled or timed out. Use the button to retry.'
+        : `Passkey step failed: ${err.message || err.name || err}`, 'error');
+      if (!cancelled) {
+        setBox('ceremony-error',
+          `Passkey step failed: ${err.message || err.name || err}. ` +
+          'Make sure your phone can complete the cross-device passkey step, then retry.');
+      }
+      $('btn-passkey-step').disabled = false;
+      $('btn-passkey-step').textContent = 'Retry passkey step on phone';
+    } finally {
+      passkeyRunning = false;
+      passkeyAbort = null;
+    }
+  }
+
+  async function submitPasskeyResult(credential) {
+    const isLogin = ceremony.type === 'login';
+    const path = isLogin ? '/api/auth/verify-assertion' : '/api/register/verify';
+    const body = isLogin
+      ? { sessionId: ceremony.sessionId, assertion: serializeCredential(credential) }
+      : { sessionId: ceremony.sessionId, credential: serializeCredential(credential) };
+    const { ok, status, data } = await api(path, { method: 'POST', body });
+    if (status === 200 && data.status === 'complete') {
+      passkeyDone = true;
+      setStage('stage-passkey', 'done', 'Verified by the server');
+      completeCeremony(data.recoveryCode || null);
+      return;
+    }
+    if (status === 202 || data.errorCode === 'DEVICE_APPROVAL_REQUIRED') {
+      passkeyDone = true;
+      setStage('stage-passkey', 'done', 'Verified — now waiting for your authorized device');
+      setStage('stage-device', deviceDone ? 'done' : 'active',
+        deviceDone ? 'Device step received' : describeError('DEVICE_APPROVAL_REQUIRED'));
+      logConsole('Passkey', 'Passkey verified. Waiting for the authorized device.', 'success');
+      return;
+    }
+    if (!ok) {
+      setStage('stage-passkey', 'error', 'Rejected by the server');
+      failCeremony(data.errorCode, data.error);
+    }
+  }
+
+  // ---- Session WebSocket events ----
+  function connectSessionSocket() {
+    closeSocket();
+    const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(
+      `${protocol}://${window.location.host}/tunnel/${ceremony.sessionId}?role=browser`);
+    ws.onmessage = (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch (e) { return; }
+      handleSessionEvent(msg);
+    };
+    ws.onclose = () => {
+      if (!finished && ceremony) {
+        logConsole('Session', 'Session connection closed; still checking status.', 'warning');
+      }
+    };
+    ws.onerror = () => logConsole('Session', 'Session connection error; still checking status.', 'warning');
+  }
+  function closeSocket() {
+    if (ws) { try { ws.close(); } catch (e) { /* already closed */ } ws = null; }
+  }
+
+  function handleSessionEvent(msg) {
+    if (finished || !ceremony) return;
+    switch (msg.event) {
+      case 'peer-status':
+        if (msg.mobileConnected) {
+          logConsole('Device', 'Phone app connected to this session.');
+          if (!deviceDone) {
+            setStage('stage-device', 'active',
+              ceremony.type === 'login'
+                ? 'Phone connected — select the match code and approve in the app'
+                : 'Phone connected — confirm binding in the app');
+          }
+        } else {
+          logConsole('Device', 'Phone app disconnected.', 'warning');
+        }
+        break;
+      case 'device-enrolled':
+        deviceDone = true;
+        setStage('stage-device', 'done', 'Authorized device bound');
+        logConsole('Device', 'Authorized device enrolled.', 'success');
+        pollSessionStatus(); // completion + recovery code come from session-status
+        break;
+      case 'device-approval-received':
+        deviceDone = true;
+        setStage('stage-device', 'done', 'Device approval received');
+        logConsole('Device', 'Authorized-device approval received.', 'success');
+        pollSessionStatus();
+        break;
+      case 'registration-complete':
+      case 'login-complete':
+        deviceDone = true;
+        setStage('stage-device', 'done',
+          ceremony.type === 'login' ? 'Device approval verified' : 'Authorized device bound');
+        // Recovery code is disclosed via session-status (completionToken),
+        // not relied on from the socket; poll to fetch it exactly once.
+        pollSessionStatus().then((handled) => {
+          if (!handled && !finished) completeCeremony(msg.recoveryCode || null);
+        });
+        break;
+      case 'session-error':
+        failCeremony(msg.errorCode, msg.error);
+        break;
+      default:
+        break;
+    }
+  }
+
+  // ---- Session-status polling (completionToken gates recovery-code disclosure) ----
+  function startPolling() {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(pollSessionStatus, 1500);
+  }
+  async function pollSessionStatus() {
+    if (!ceremony || finished) return true;
+    const params = new URLSearchParams({ sessionId: ceremony.sessionId });
+    if (ceremony.completionToken) params.set('completionToken', ceremony.completionToken);
+    let result;
+    try {
+      result = await api(`/api/auth/session-status?${params.toString()}`);
+    } catch (err) {
+      return false; // transient; next tick retries
+    }
+    const { ok, data } = result;
+    if (!ok) {
+      if (data.errorCode) failCeremony(data.errorCode, data.error);
+      return true;
+    }
+    switch (data.status) {
+      case 'complete':
+        passkeyDone = true;
+        deviceDone = true;
+        setStage('stage-passkey', 'done', 'Verified by the server');
+        setStage('stage-device', 'done',
+          ceremony.type === 'login' ? 'Device approval verified' : 'Authorized device bound');
+        completeCeremony(data.recoveryCode || null);
+        return true;
+      case 'awaiting_device':
+        if (passkeyDone && !deviceDone) {
+          setStage('stage-device', 'active', describeError('DEVICE_APPROVAL_REQUIRED'));
+        }
+        return false;
+      case 'expired':
+        failCeremony(data.errorCode || 'SESSION_EXPIRED', data.error);
+        return true;
+      case 'rejected':
+        failCeremony(data.errorCode, data.error);
+        return true;
+      default: // pending
+        return false;
+    }
+  }
+
+  function stopCeremonyTransport() {
+    clearInterval(pollTimer);
+    clearInterval(expiryTimer);
+    closeSocket();
+    if (passkeyAbort) { try { passkeyAbort.abort(); } catch (e) { /* noop */ } }
+  }
+
+  function completeCeremony(recoveryCode) {
+    if (finished) return;
+    finished = true;
+    stopCeremonyTransport();
+    setStage('stage-result', 'done',
+      ceremony.type === 'login' ? 'Signed in' : 'Passkey + device pair registered');
+    logConsole('Result', 'Both signatures verified by the server.', 'success');
+    const username = ceremony.username;
+    ceremony = null;
+    if (recoveryCode) {
+      $('recovery-code-value').textContent = recoveryCode;
+      showPanel('recoveryCode');
+    } else {
+      showDashboard(username);
+    }
+  }
+
+  function failCeremony(errorCode, serverMessage) {
+    if (finished) return;
+    finished = true;
+    stopCeremonyTransport();
+    const message = describeError(errorCode, serverMessage);
+    setStage('stage-result', 'error', message);
+    if (errorCode && errorCode.startsWith('DEVICE_') && errorCode !== 'DEVICE_APPROVAL_REQUIRED') {
+      setStage('stage-device', 'error', message);
+    }
+    if (errorCode === 'MATCH_CODE_MISMATCH') setStage('stage-device', 'error', message);
+    setBox('ceremony-error', message);
+    logConsole('Result', message, 'error');
+    $('btn-passkey-step').disabled = true;
+  }
+
+  // ---- Dashboard: me / logout / revoke / signed-in recovery ----
+  async function showDashboard(fallbackUsername) {
+    setBox('dashboard-error', '');
+    $('rp-display').textContent = window.location.hostname;
+    $('user-display').textContent = fallbackUsername || 'User';
+    $('me-details').innerHTML = '';
+    showPanel('dashboard');
+    const { ok, data } = await api('/api/auth/me').catch(() => ({ ok: false, data: {} }));
+    if (!ok) return; // dashboard still shows; actions will surface AUTH_REQUIRED
+    const me = data.user || data;
+    if (me.username) $('user-display').textContent = me.username;
+    const rows = [];
+    if (me.username) rows.push(['Account', me.username]);
+    const device = me.device || data.device;
+    if (device) {
+      if (device.name) rows.push(['Authorized device', device.name]);
+      if (device.platform) rows.push(['Device platform', device.platform]);
+      if (device.status) rows.push(['Device status', device.status]);
+    }
+    $('me-details').innerHTML = rows.map(([label, value]) => {
+      const row = document.createElement('div');
+      row.className = 'detail-row';
+      const labelEl = document.createElement('span');
+      labelEl.className = 'detail-label';
+      labelEl.textContent = `${label}:`;
+      const valueEl = document.createElement('span');
+      valueEl.className = 'detail-val';
+      valueEl.textContent = String(value);
+      row.append(labelEl, valueEl);
+      return row.outerHTML;
+    }).join('');
+  }
+
+  function backToAuth(infoMessage) {
+    stopCeremonyTransport();
+    ceremony = null;
+    finished = false;
+    showPanel('auth');
+    if (infoMessage) setBox('auth-info', infoMessage);
+  }
+
+  // ---- Wire up controls ----
+  function requireUsername() {
+    const username = usernameInput.value.trim();
+    if (!username) setBox('auth-error', 'Please enter a username.');
+    return username;
+  }
+
+  $('btn-login').addEventListener('click', () => {
+    const username = requireUsername();
+    if (username) startCeremony('login', '/api/auth/login-options', { username });
+  });
+  $('btn-register').addEventListener('click', () => {
+    const username = requireUsername();
+    if (username) startCeremony('register', '/api/register/options', { username });
+  });
+  $('btn-show-recovery').addEventListener('click', () => {
+    $('recovery-box').classList.toggle('hidden');
+  });
+  $('btn-recover').addEventListener('click', () => {
+    const username = requireUsername();
+    const recoveryCode = $('recovery-code').value.trim();
+    if (!username) return;
+    if (!recoveryCode) {
+      setBox('auth-error', 'Please enter your recovery code.');
+      return;
+    }
+    startCeremony('recover', '/api/recover/options', { username, recoveryCode });
+  });
+  $('btn-passkey-step').addEventListener('click', runPasskeyStep);
+  $('btn-cancel').addEventListener('click', () => backToAuth('Ceremony cancelled.'));
+  $('btn-copy-token').addEventListener('click', async (event) => {
+    await navigator.clipboard.writeText($('session-token').textContent).catch(() => {});
+    event.target.textContent = 'Copied!';
+    setTimeout(() => { event.target.textContent = 'Copy'; }, 1500);
+  });
+  $('btn-copy-recovery').addEventListener('click', async (event) => {
+    await navigator.clipboard.writeText($('recovery-code-value').textContent).catch(() => {});
+    event.target.textContent = 'Copied!';
+    setTimeout(() => { event.target.textContent = 'Copy recovery code'; }, 1500);
+  });
+  $('btn-recovery-saved').addEventListener('click', () => {
+    $('recovery-code-value').textContent = '';
+    showDashboard(usernameInput.value.trim());
+  });
+  $('btn-logout').addEventListener('click', async () => {
+    await api('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+    backToAuth('Logged out.');
+  });
+  $('btn-revoke').addEventListener('click', async () => {
+    const confirmed = window.confirm(
+      'Revoke your authorized device and its paired passkey? ' +
+      'The account returns to unregistered state and you can register a new pair.');
+    if (!confirmed) return;
+    const { ok, data } = await api('/api/devices/revoke', { method: 'POST', body: {} })
+      .catch(() => ({ ok: false, data: {} }));
+    if (ok) {
+      backToAuth('Authorized device and paired passkey revoked. ' +
+        'Register a new passkey + authorized device pair to sign in again.');
+    } else {
+      setBox('dashboard-error', describeError(data.errorCode, data.error));
+    }
+  });
+  $('btn-recover-signed-in').addEventListener('click', async () => {
+    const username = $('user-display').textContent.trim();
+    // Signed-in gate: no recovery code needed; the auth cookie authorizes it.
+    await startCeremony('recover', '/api/recover/options', { username });
+  });
+
+  // Restore an existing signed-in session, if any.
+  api('/api/auth/me').then(({ ok, data }) => {
+    if (ok) {
+      const me = data.user || data;
+      if (me.username) usernameInput.value = me.username;
+      showDashboard(me.username);
+    }
+  }).catch(() => { /* not signed in */ });
 });

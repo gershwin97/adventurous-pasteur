@@ -1,86 +1,92 @@
 import SwiftUI
+import UIKit
 import LocalAuthentication
-import CryptoKit
 
+/// Authorized-device approval app for the dual-signature design
+/// (docs/dual-signature-device-binding.md).
+///
+/// The passkey ceremony itself is performed by the system hybrid
+/// (caBLE) flow on this phone; this app provides the second signature:
+/// it scans the session QR code, shows origin / username / time, asks the
+/// user to pick the number shown in the browser, and — after Face ID —
+/// signs the approval with the Secure Enclave device key plus an App
+/// Attest assertion. For register / recover it enrolls this device
+/// (device key + App Attest) as the single authorized device.
 struct ContentView: View {
-    // UI Navigation State
     enum Screen {
-        case connect, processing, approve, success
+        case connect, processing, enroll, approve, sent
     }
-    
+
+    struct SessionInfo {
+        var ceremonyType: String
+        var username: String
+        var origin: String
+        var matchCode: String?
+        var c1: String?
+        var c2: String?
+        var enrollmentChallenge: String?
+        var receivedAt: Date
+    }
+
     @State private var currentScreen: Screen = .connect
     @State private var isShowingScanner = false
     @State private var manualToken = ""
     @State private var errorMessage = ""
-    
-    // FIDO Session State
-    @State private var username = "alice"
+    @State private var statusMessage = ""
+    @State private var isWorking = false
+    @State private var showResetConfirmation = false
+
+    // QR token fields: sessionId:psk:host:port:username:ceremonyType
     @State private var sessionId = ""
     @State private var psk = ""
     @State private var hostIp = ""
     @State private var port = ""
+    @State private var username = ""
     @State private var ceremonyType = "login"
-    
-    
-    // Decrypted FIDO options
-    @State private var fidoChallenge = ""
-    @State private var fidoRpId = "localhost"
-    @State private var activePrivateKeyData: Data? = nil
-    @State private var activeKeyIdHex = ""
-    
-    // Proximity states
-    @State private var isProximityVerified = false
-    @State private var verificationCode = "----"
-    
-    // Log feed for debugging
+
+    // session-info from the server
+    @State private var sessionInfo: SessionInfo? = nil
+    @State private var matchOptions: [String] = []
+    @State private var selectedMatchCode: String? = nil
+    @State private var outcomeConfirmed = false
+
     @State private var logs: [String] = []
 
-    // Helper classes
     private let tunnelClient = TunnelClient()
-    private let cryptoManager = CryptoManager.shared
-    private let bleAdvertiser = BLEAdvertiser.shared
     private let coordinator = TunnelCoordinator()
 
     var body: some View {
         ZStack {
-            // Dark elegant background
             Color(red: 13/255, green: 15/255, blue: 20/255)
                 .ignoresSafeArea()
-            
+
             VStack {
-                switch currentScreen {
-                case .connect:
-                    connectView
-                case .processing:
-                    processingView
-                case .approve:
-                    approveView
-                case .success:
-                    successView
+                ScrollView {
+                    switch currentScreen {
+                    case .connect:
+                        connectView
+                    case .processing:
+                        processingView
+                    case .enroll:
+                        enrollView
+                    case .approve:
+                        approveView
+                    case .sent:
+                        sentView
+                    }
                 }
-                
-                Spacer()
-                
-                // Real-time Visual Log Feed
+
                 logConsoleView
             }
             .padding()
         }
         .onAppear {
-            coordinator.onConnect = {
-                self.tunnelClientDidConnect()
-            }
-            coordinator.onDisconnect = {
-                self.tunnelClientDidDisconnect()
-            }
-            coordinator.onMessage = { text in
-                self.tunnelClientDidReceiveMessage(text: text)
-            }
-            coordinator.onError = { error in
-                self.tunnelClientDidEncounterError(error: error)
-            }
+            coordinator.onConnect = { self.tunnelClientDidConnect() }
+            coordinator.onDisconnect = { self.tunnelClientDidDisconnect() }
+            coordinator.onMessage = { text in self.tunnelClientDidReceiveMessage(text: text) }
+            coordinator.onError = { error in self.tunnelClientDidEncounterError(error: error) }
             tunnelClient.delegate = coordinator
-            log("Authenticator app initialized. Ready.", type: "[System]")
+            log("Authorized-device app ready. Device key present: \(DeviceKeyManager.shared.hasDeviceKey).", type: "[System]")
         }
         .sheet(isPresented: $isShowingScanner) {
             QRScannerView(onScanResult: { scannedCode in
@@ -90,34 +96,47 @@ struct ContentView: View {
                 isShowingScanner = false
             })
         }
+        .confirmationDialog(
+            "Reset device binding on this phone?",
+            isPresented: $showResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete device key and attestation", role: .destructive) {
+                DeviceKeyManager.shared.deleteDeviceKey()
+                AppAttestManager.shared.reset()
+                log("Local device key and App Attest identity deleted. Re-bind via register / recover.", type: "[System]")
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This phone will no longer be able to approve logins until it is bound again. The server-side binding is not changed by this.")
+        }
     }
 
-    // --- Sub-Views ---
+    // MARK: - Sub-views
 
     private var connectView: some View {
         VStack(spacing: 24) {
             Spacer().frame(height: 32)
-            
-            // Logo
+
             VStack(spacing: 8) {
                 Text("🔑")
                     .font(.system(size: 64))
-                Text("Passkey Mobile")
+                Text("Authorized Device")
                     .font(.title)
                     .fontWeight(.bold)
                     .foregroundColor(.white)
-                Text("FIDO / CTAP2.1 Roaming Authenticator")
+                Text("Scan the session QR code shown in the browser")
                     .font(.subheadline)
                     .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
             }
-            
-            // Token manual input
+
             VStack(alignment: .leading, spacing: 8) {
-                Text("CONNECT TO SESSION")
+                Text("SESSION TOKEN")
                     .font(.caption)
                     .fontWeight(.bold)
                     .foregroundColor(.gray)
-                
+
                 TextEditor(text: $manualToken)
                     .font(.system(.body, design: .monospaced))
                     .frame(height: 72)
@@ -129,10 +148,10 @@ struct ContentView: View {
             .padding()
             .background(Color.white.opacity(0.02))
             .cornerRadius(16)
-            
+
             Button(action: {
-                guard !manualToken.isEmpty else {
-                    errorMessage = "Please enter session token."
+                guard !manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    errorMessage = "Please enter a session token."
                     return
                 }
                 parseAndConnect(manualToken)
@@ -145,15 +164,13 @@ struct ContentView: View {
                     .foregroundColor(.white)
                     .cornerRadius(12)
             }
-            
+
             Text("OR")
                 .font(.caption)
                 .foregroundColor(.gray)
                 .fontWeight(.bold)
-            
-            Button(action: {
-                isShowingScanner = true
-            }) {
+
+            Button(action: { isShowingScanner = true }) {
                 Text("Scan QR Code via Camera")
                     .fontWeight(.semibold)
                     .frame(maxWidth: .infinity)
@@ -163,34 +180,89 @@ struct ContentView: View {
                     .cornerRadius(12)
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.1), lineWidth: 1))
             }
-            
+
             if !errorMessage.isEmpty {
                 Text(errorMessage)
                     .font(.caption)
                     .foregroundColor(.red)
+                    .multilineTextAlignment(.center)
             }
+
+            Button(action: { showResetConfirmation = true }) {
+                Text("Reset device binding on this phone")
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
+            .padding(.top, 8)
         }
     }
 
     private var processingView: some View {
         VStack(spacing: 32) {
             Spacer().frame(height: 64)
-            
+
             ProgressView()
                 .scaleEffect(1.5)
                 .progressViewStyle(CircularProgressViewStyle(tint: .green))
-            
+
             VStack(spacing: 8) {
-                Text("Connecting to Browser...")
+                Text("Connecting…")
                     .font(.title2)
                     .fontWeight(.bold)
                     .foregroundColor(.white)
-                Text("Session ID: \(String(sessionId.prefix(8)))...")
+                Text("Session ID: \(String(sessionId.prefix(8)))…")
                     .font(.system(.caption, design: .monospaced))
                     .foregroundColor(.green)
-                Text("Connecting to signaling server...")
+                Text(statusMessage.isEmpty ? "Waiting for session details from the server…" : statusMessage)
                     .font(.subheadline)
                     .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+            }
+
+            cancelButton
+        }
+    }
+
+    private var enrollView: some View {
+        VStack(spacing: 24) {
+            Spacer().frame(height: 32)
+
+            Text("📱")
+                .font(.system(size: 64))
+
+            VStack(spacing: 8) {
+                Text(ceremonyType == "recover" ? "Re-bind This Device?" : "Bind This Device?")
+                    .font(.title2)
+                    .fontWeight(.bold)
+                    .foregroundColor(.white)
+                Text("This phone becomes the single authorized device for the account. Any previously bound device is revoked.")
+                    .font(.subheadline)
+                    .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            }
+
+            sessionDetailsCard
+
+            if !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .multilineTextAlignment(.center)
+            }
+
+            HStack(spacing: 12) {
+                cancelButton
+                Button(action: { Task { await enrollDevice() } }) {
+                    Text(isWorking ? "Binding…" : "Bind with Face ID")
+                        .fontWeight(.bold)
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                        .background(isWorking ? Color.gray.opacity(0.3) : Color.green)
+                        .foregroundColor(.white)
+                        .cornerRadius(12)
+                }
+                .disabled(isWorking)
             }
         }
     }
@@ -198,88 +270,43 @@ struct ContentView: View {
     private var approveView: some View {
         VStack(spacing: 24) {
             Spacer().frame(height: 32)
-            
+
             Text("🛡️")
                 .font(.system(size: 64))
-            
+
             VStack(spacing: 8) {
                 Text("Approve Login?")
                     .font(.title2)
                     .fontWeight(.bold)
                     .foregroundColor(.white)
-                Text("A computer is requesting access to your registered credentials")
+                Text("Only approve if you started this login in the browser just now.")
                     .font(.subheadline)
                     .foregroundColor(.gray)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
             }
-            
-            // Relayed Metadata Details Card
+
+            sessionDetailsCard
+
             VStack(spacing: 12) {
-                HStack {
-                    Text("Session ID:")
-                        .foregroundColor(.gray)
-                    Spacer()
-                    Text(String(sessionId.prefix(8)) + "...")
-                        .font(.system(.body, design: .monospaced))
-                        .fontWeight(.semibold)
-                        .foregroundColor(.white)
-                }
-                Divider().background(Color.white.opacity(0.08))
-                HStack {
-                    Text("Matching Code:")
-                        .foregroundColor(.gray)
-                    Spacer()
-                    Text(verificationCode)
-                        .font(.system(.body, design: .monospaced))
-                        .fontWeight(.bold)
-                        .foregroundColor(.green)
-                }
-                Divider().background(Color.white.opacity(0.08))
-                HStack {
-                    Text("BLE Proximity:")
-                        .foregroundColor(.gray)
-                    Spacer()
-                    Text(isProximityVerified ? "🟢 Verified Nearby" : "🔵 Scanning...")
-                        .fontWeight(.semibold)
-                        .foregroundColor(isProximityVerified ? .green : .blue)
-                }
-                Divider().background(Color.white.opacity(0.08))
-                HStack {
-                    Text("User Account:")
-                        .foregroundColor(.gray)
-                    Spacer()
-                    Text(username)
-                        .fontWeight(.semibold)
-                        .foregroundColor(.white)
-                }
-                Divider().background(Color.white.opacity(0.08))
-                HStack {
-                    Text("Request Origin:")
-                        .foregroundColor(.gray)
-                    Spacer()
-                    Text(fidoRpId)
-                        .fontWeight(.semibold)
-                        .foregroundColor(.green)
-                }
-                Divider().background(Color.white.opacity(0.08))
-                HStack {
-                    Text("Host IP:")
-                        .foregroundColor(.gray)
-                    Spacer()
-                    Text(hostIp)
-                        .fontWeight(.semibold)
-                        .foregroundColor(.white)
-                }
-                if activePrivateKeyData == nil && ceremonyType == "login" {
-                    Divider().background(Color.white.opacity(0.08))
-                    HStack {
-                        Text("Error:")
-                            .foregroundColor(.red)
-                        Spacer()
-                        Text("No matching passkey found")
-                            .fontWeight(.semibold)
-                            .foregroundColor(.red)
+                Text("Select the number shown in the browser")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundColor(.white)
+
+                HStack(spacing: 12) {
+                    ForEach(matchOptions, id: \.self) { option in
+                        Button(action: { selectedMatchCode = option }) {
+                            Text(option)
+                                .font(.system(.title2, design: .monospaced))
+                                .fontWeight(.bold)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(selectedMatchCode == option ? Color.green : Color.white.opacity(0.05))
+                                .foregroundColor(.white)
+                                .cornerRadius(12)
+                                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.1), lineWidth: 1))
+                        }
                     }
                 }
             }
@@ -287,14 +314,20 @@ struct ContentView: View {
             .background(Color.white.opacity(0.02))
             .cornerRadius(16)
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
-            
+
+            if !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundColor(.red)
+                    .multilineTextAlignment(.center)
+            }
+
             HStack(spacing: 12) {
                 Button(action: {
-                    log("Auth request denied by user.", type: "[Auth]")
-                    sendPayloadOverTunnel(event: "relay", text: "{\"error\":\"Authentication denied by user\"}")
+                    log("Login approval denied by user.", type: "[Auth]")
                     reset()
                 }) {
-                    Text("Deny Request")
+                    Text("Deny")
                         .fontWeight(.semibold)
                         .frame(maxWidth: .infinity)
                         .padding()
@@ -303,43 +336,25 @@ struct ContentView: View {
                         .cornerRadius(12)
                         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.1), lineWidth: 1))
                 }
-                
-                Button(action: triggerFaceIDAuthentication) {
-                    if !isProximityVerified {
-                        Text("Waiting for Proximity...")
-                            .fontWeight(.bold)
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Color.gray.opacity(0.3))
-                            .foregroundColor(.gray)
-                            .cornerRadius(12)
-                    } else if activePrivateKeyData == nil && ceremonyType == "login" {
-                        Text("No Passkey Found")
-                            .fontWeight(.bold)
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Color.red.opacity(0.3))
-                            .foregroundColor(.gray)
-                            .cornerRadius(12)
-                    } else {
-                        Text("Approve FaceID")
-                            .fontWeight(.bold)
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Color.green)
-                            .foregroundColor(.white)
-                            .cornerRadius(12)
-                    }
+
+                Button(action: { Task { await approveLogin() } }) {
+                    Text(isWorking ? "Approving…" : "Approve with Face ID")
+                        .fontWeight(.bold)
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                        .background(selectedMatchCode == nil || isWorking ? Color.gray.opacity(0.3) : Color.green)
+                        .foregroundColor(.white)
+                        .cornerRadius(12)
                 }
-                .disabled(!isProximityVerified || (activePrivateKeyData == nil && ceremonyType == "login"))
+                .disabled(selectedMatchCode == nil || isWorking)
             }
         }
     }
 
-    private var successView: some View {
+    private var sentView: some View {
         VStack(spacing: 24) {
             Spacer().frame(height: 64)
-            
+
             ZStack {
                 Circle()
                     .fill(Color.green)
@@ -348,17 +363,27 @@ struct ContentView: View {
                     .font(.system(size: 40, weight: .bold))
                     .foregroundColor(.white)
             }
-            
+
             VStack(spacing: 8) {
-                Text("Authentication Complete")
+                Text(outcomeConfirmed ? "Complete" : "Sent")
                     .font(.title2)
                     .fontWeight(.bold)
                     .foregroundColor(.white)
-                Text("The browser is now logged in. You can close this screen.")
+                Text(statusMessage.isEmpty
+                     ? "Check the browser for the result."
+                     : statusMessage)
                     .font(.subheadline)
                     .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                if !errorMessage.isEmpty {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .multilineTextAlignment(.center)
+                }
             }
-            
+
             Button(action: reset) {
                 Text("Done")
                     .fontWeight(.semibold)
@@ -369,6 +394,55 @@ struct ContentView: View {
                     .cornerRadius(12)
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.1), lineWidth: 1))
             }
+        }
+    }
+
+    private var sessionDetailsCard: some View {
+        VStack(spacing: 12) {
+            detailRow(label: "Origin:", value: sessionInfo?.origin ?? "—", valueColor: .green)
+            Divider().background(Color.white.opacity(0.08))
+            detailRow(label: "Account:", value: sessionInfo?.username ?? username)
+            Divider().background(Color.white.opacity(0.08))
+            detailRow(label: "Ceremony:", value: ceremonyType)
+            Divider().background(Color.white.opacity(0.08))
+            detailRow(
+                label: "Requested:",
+                value: sessionInfo.map {
+                    DateFormatter.localizedString(from: $0.receivedAt, dateStyle: .none, timeStyle: .medium)
+                } ?? "—"
+            )
+            Divider().background(Color.white.opacity(0.08))
+            detailRow(label: "Session:", value: String(sessionId.prefix(8)) + "…", monospaced: true)
+        }
+        .padding()
+        .background(Color.white.opacity(0.02))
+        .cornerRadius(16)
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08), lineWidth: 1))
+    }
+
+    private func detailRow(label: String, value: String, valueColor: Color = .white, monospaced: Bool = false) -> some View {
+        HStack {
+            Text(label)
+                .foregroundColor(.gray)
+            Spacer()
+            Text(value)
+                .font(monospaced ? .system(.body, design: .monospaced) : .body)
+                .fontWeight(.semibold)
+                .foregroundColor(valueColor)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private var cancelButton: some View {
+        Button(action: reset) {
+            Text("Cancel")
+                .fontWeight(.semibold)
+                .frame(maxWidth: .infinity)
+                .padding()
+                .background(Color.white.opacity(0.05))
+                .foregroundColor(.white)
+                .cornerRadius(12)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.1), lineWidth: 1))
         }
     }
 
@@ -384,11 +458,11 @@ struct ContentView: View {
                     .fill(Color.green)
                     .frame(width: 6, height: 6)
             }
-            
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(logs.reversed(), id: \.self) { logLine in
-                        Text(logLine)
+                    ForEach(logs.indices.reversed(), id: \.self) { index in
+                        Text(logs[index])
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundColor(.white.opacity(0.8))
                     }
@@ -401,127 +475,79 @@ struct ContentView: View {
         .cornerRadius(12)
     }
 
-    // --- Parser & WS Initiator ---
+    // MARK: - QR token parsing & connection
 
     private func parseAndConnect(_ data: String) {
         guard currentScreen == .connect else { return }
-        let trimmedData = data.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        if trimmedData.hasPrefix("{") {
-            // Format 1: Raw JSON string from QR Code
-            guard let dataObj = trimmedData.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: dataObj) as? [String: String] else {
+        let trimmed = data.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let tunnelURL: URL
+        if trimmed.hasPrefix("{") {
+            // Legacy JSON token (kept for manual testing).
+            guard let dataObj = trimmed.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: dataObj) as? [String: String],
+                  let tunnelString = json["tunnelUrl"],
+                  let url = URL(string: tunnelString) else {
                 errorMessage = "Failed to parse JSON session token."
                 return
             }
-            
             sessionId = json["sessionId"] ?? ""
             psk = json["psk"] ?? ""
-            ceremonyType = json["type"] ?? "login"
-            username = json["username"] ?? "alice"
-            
-            guard let tunnelStr = json["tunnelUrl"],
-                  let url = URL(string: tunnelStr) else {
-                errorMessage = "Invalid websocket URL."
-                return
-            }
-            
-            hostIp = url.host ?? "localhost"
-            port = url.port != nil ? String(url.port!) : "3000"
-            
-            // Calculate verificationCode from psk
-            if let pskInt = UInt32(psk.prefix(8), radix: 16) {
-                let codeVal = pskInt % 10000
-                verificationCode = String(format: "%04d", codeVal)
-            } else {
-                verificationCode = "----"
-            }
-            isProximityVerified = false
-            errorMessage = ""
-            log("Connecting to session: \(sessionId)", type: "[Tunnel]")
-            
-            // Establish WebSocket client
-            currentScreen = .processing
-            #if targetEnvironment(simulator)
-            tunnelClient.connect(url: url, deviceType: "simulator")
-            #else
-            tunnelClient.connect(url: url, deviceType: "ios")
-            #endif
+            username = json["username"] ?? ""
+            ceremonyType = json["type"] ?? json["ceremonyType"] ?? "login"
+            hostIp = url.host ?? ""
+            port = url.port.map(String.init) ?? ""
+            tunnelURL = url
         } else {
-            // Format 2: Colon-separated Bypass Token (SessionID:PSK:HostIP:Port:Username:CeremonyType)
-            let parts = trimmedData.components(separatedBy: ":")
-            guard parts.count >= 4 else {
-                errorMessage = "Invalid token format. Expected JSON or SessionID:PSK:HostIP:Port."
+            // Contract token: sessionId:psk:host:port:username:ceremonyType
+            let parts = trimmed.components(separatedBy: ":")
+            guard parts.count >= 6 else {
+                errorMessage = "Invalid token. Expected sessionId:psk:host:port:username:ceremonyType."
                 return
             }
-            
             sessionId = parts[0]
             psk = parts[1]
             hostIp = parts[2]
             port = parts[3]
-            
-            // Extract optional username and ceremonyType from token parts
-            if parts.count >= 6 {
-                username = parts[4]
-                ceremonyType = parts[5]
-            } else if parts.count >= 5 {
-                username = parts[4]
-                ceremonyType = "login"
-            } else {
-                username = "alice"
-                ceremonyType = "login"
-            }
-            
-            let tunnelUrlStr = "ws://\(hostIp):\(port)/tunnel/\(sessionId)"
-            guard let url = URL(string: tunnelUrlStr) else {
-                errorMessage = "Failed to build websocket URL."
+            ceremonyType = parts[parts.count - 1]
+            username = parts[4..<(parts.count - 1)].joined(separator: ":")
+            guard ["register", "recover", "login"].contains(ceremonyType),
+                  let url = URL(string: "ws://\(hostIp):\(port)/tunnel/\(sessionId)") else {
+                errorMessage = "Invalid token ceremony type or server address."
                 return
             }
-            
-            // Calculate verificationCode from psk
-            if let pskInt = UInt32(psk.prefix(8), radix: 16) {
-                let codeVal = pskInt % 10000
-                verificationCode = String(format: "%04d", codeVal)
-            } else {
-                verificationCode = "----"
-            }
-            isProximityVerified = false
-            errorMessage = ""
-            log("Connecting to session: \(sessionId)", type: "[Tunnel]")
-            
-            // Establish WebSocket client
-            currentScreen = .processing
-            #if targetEnvironment(simulator)
-            tunnelClient.connect(url: url, deviceType: "simulator")
-            #else
-            tunnelClient.connect(url: url, deviceType: "ios")
-            #endif
+            tunnelURL = url
         }
+
+        guard !sessionId.isEmpty else {
+            errorMessage = "Token is missing a sessionId."
+            return
+        }
+
+        errorMessage = ""
+        statusMessage = ""
+        sessionInfo = nil
+        matchOptions = []
+        selectedMatchCode = nil
+        outcomeConfirmed = false
+        log("Connecting to \(ceremonyType) session \(String(sessionId.prefix(8)))… for \(username).", type: "[Tunnel]")
+        currentScreen = .processing
+        // device-type=ios always: this app must not claim to be the simulator.
+        tunnelClient.connect(url: tunnelURL, deviceType: "ios")
     }
 
-    // --- Tunnel Client Delegate ---
+    // MARK: - Tunnel delegate
 
     func tunnelClientDidConnect() {
-        log("WebSocket connected. Starting BLE Advertising...", type: "[Tunnel]")
-        
-        // Calculate SHA-256 session token hash to advertise over BLE
-        let tokenHashInput = sessionId + psk
-        let tokenHashData = Data(tokenHashInput.utf8)
-        let hash = SHA256.hash(data: tokenHashData)
-        let hashHex = hash.map { String(format: "%02hhx", $0) }.joined()
-        
-        // Start physical BLE Advertiser
-        #if !targetEnvironment(simulator)
-        bleAdvertiser.startAdvertising(tokenHashHex: hashHex)
-        #else
-        log("BLE Advertiser bypassed (Simulator Build).", type: "[BLE]")
-        #endif
+        log("WebSocket connected. Waiting for session-info…", type: "[Tunnel]")
     }
 
     func tunnelClientDidDisconnect() {
         log("WebSocket disconnected.", type: "[Tunnel]")
-        bleAdvertiser.stopAdvertising()
-        currentScreen = .connect
+        if currentScreen != .sent && currentScreen != .connect {
+            errorMessage = "Connection closed before the ceremony completed."
+            currentScreen = .connect
+        }
     }
 
     func tunnelClientDidReceiveMessage(text: String) {
@@ -529,94 +555,46 @@ struct ContentView: View {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
         }
-        
-        // Check for relayed errors from the browser portal
-        if let errMsg = json["error"] as? String {
-            log("Error: \(errMsg)", type: "[Error]")
-            errorMessage = errMsg
-            currentScreen = .connect
-            return
-        }
-        
-        // Check for proximity-verified event
-        if let event = json["event"] as? String, event == "proximity-verified" {
-            log("BLE proximity verified by browser. Tunnel unlocked.", type: "[Proximity]")
-            isProximityVerified = true
-        }
 
-        // Check for encrypted WebAuthn options
-        if json["ciphertext"] != nil,
-           let iv = json["iv"] as? String,
-           let tag = json["tag"] as? String,
-           let ciphertext = json["ciphertext"] as? String {
-            
-            log("Received encrypted WebAuthn payload. Decrypting...", type: "[Crypto]")
-            let payload = CryptoManager.EncryptedPayload(iv: iv, tag: tag, ciphertext: ciphertext)
-            
-            if let decrypted = cryptoManager.decrypt(payload: payload, pskHex: psk),
-               let decData = decrypted.data(using: .utf8),
-               let options = try? JSONSerialization.jsonObject(with: decData) as? [String: Any] {
-                
-                log("Decryption successful. Loading options.", type: "[Crypto]")
-                fidoChallenge = options["challenge"] as? String ?? ""
-                fidoRpId = options["rpId"] as? String ?? (options["rp"] as? [String: Any])?["id"] as? String ?? "localhost"
-                
-                activePrivateKeyData = nil
-                activeKeyIdHex = ""
-                
-                // Dynamically detect ceremony type
-                if options["user"] != nil && options["rp"] != nil {
-                    ceremonyType = "registration"
-                    if let userObj = options["user"] as? [String: Any],
-                       let userNameStr = userObj["name"] as? String {
-                        username = userNameStr
-                    }
-                } else {
-                    ceremonyType = "login"
-                    var foundMatchingCred = false
-                    if let allowCredentials = options["allowCredentials"] as? [[String: Any]] {
-                        for cred in allowCredentials {
-                            if let credId = cred["id"] as? String,
-                               let storedCred = UserDefaults.standard.dictionary(forKey: "passkey_cred_\(credId)") {
-                                if let storedUsername = storedCred["username"] as? String,
-                                   let privateKeyB64 = storedCred["privateKey"] as? String,
-                                   let privateKeyData = Data(base64Encoded: privateKeyB64),
-                                   let keyIdHex = storedCred["keyId"] as? String {
-                                    username = storedUsername
-                                    activePrivateKeyData = privateKeyData
-                                    activeKeyIdHex = keyIdHex
-                                    foundMatchingCred = true
-                                    break
-                                }
-                            }
-                        }
-                    }
-                    
-                    if !foundMatchingCred {
-                        // Fallback to legacy single key stored in UserDefaults only if it matches the requested username
-                        if let storedUsername = UserDefaults.standard.string(forKey: "passkey_username"),
-                           let privateKeyData = UserDefaults.standard.data(forKey: "passkey_private") {
-                            
-                            let optUsername = options["username"] as? String
-                            if optUsername == nil || storedUsername == optUsername {
-                                username = storedUsername
-                                activePrivateKeyData = privateKeyData
-                                if let publicKeyData = UserDefaults.standard.data(forKey: "passkey_public") {
-                                    let publicKeyHex = publicKeyData.map { String(format: "%02hhx", $0) }.joined()
-                                    activeKeyIdHex = String(publicKeyHex.prefix(16)).lowercased()
-                                } else {
-                                    activeKeyIdHex = "mock-keyid-hex"
-                                }
-                            }
-                        } else if let optUsername = options["username"] as? String {
-                            username = optUsername
-                        }
-                    }
-                }
-                
-                currentScreen = .approve
+        switch json["event"] as? String {
+        case "session-info":
+            handleSessionInfo(json)
+        case "peer-status":
+            let browser = json["browserConnected"] as? Bool ?? false
+            log("Peer status: browser \(browser ? "connected" : "not connected").", type: "[Tunnel]")
+        case "device-enrolled":
+            AppAttestManager.shared.confirmEnrollment(deviceId: json["deviceId"] as? String)
+            outcomeConfirmed = true
+            statusMessage = "This device is bound. Finish the passkey step in the browser if it is still pending."
+            currentScreen = .sent
+            log("Server confirmed device enrollment.", type: "[Enroll]")
+        case "registration-complete":
+            AppAttestManager.shared.confirmEnrollment(deviceId: json["deviceId"] as? String)
+            outcomeConfirmed = true
+            statusMessage = "Registration complete. Save the recovery code shown in the browser."
+            currentScreen = .sent
+            log("Registration complete.", type: "[Enroll]")
+        case "device-approval-received":
+            statusMessage = "Approval received by the server. Check the browser."
+            log("Server received the device approval.", type: "[Auth]")
+        case "login-complete":
+            outcomeConfirmed = true
+            statusMessage = "Login complete. The browser is now signed in."
+            currentScreen = .sent
+            log("Login complete.", type: "[Auth]")
+        case "session-error":
+            let code = json["errorCode"] as? String ?? "UNKNOWN"
+            errorMessage = "Server error: \(code)"
+            log("Session error: \(code).", type: "[Error]")
+            if currentScreen == .sent {
+                statusMessage = "The server rejected this ceremony."
             } else {
-                log("Decryption failed. Invalid PSK.", type: "[Crypto]")
+                currentScreen = .connect
+            }
+        default:
+            if let message = json["error"] as? String {
+                errorMessage = message
+                log("Error: \(message)", type: "[Error]")
             }
         }
     }
@@ -625,280 +603,223 @@ struct ContentView: View {
         log("Error: \(error.localizedDescription)", type: "[Error]")
     }
 
-    // --- FaceID Authorization Mock ---
+    private func handleSessionInfo(_ json: [String: Any]) {
+        if let serverSessionId = json["sessionId"] as? String,
+           !serverSessionId.isEmpty, serverSessionId != sessionId {
+            errorMessage = "Session mismatch between QR code and server. Scan the current QR code."
+            currentScreen = .connect
+            tunnelClient.disconnect()
+            return
+        }
 
-    private func triggerFaceIDAuthentication() {
+        let info = SessionInfo(
+            ceremonyType: json["ceremonyType"] as? String ?? ceremonyType,
+            username: json["username"] as? String ?? username,
+            origin: json["origin"] as? String ?? "",
+            matchCode: json["matchCode"] as? String,
+            c1: json["c1"] as? String,
+            c2: json["c2"] as? String,
+            enrollmentChallenge: json["enrollmentChallenge"] as? String,
+            receivedAt: Date()
+        )
+        sessionInfo = info
+        ceremonyType = info.ceremonyType
+        username = info.username
+        log("Session-info: \(info.ceremonyType) for \(info.username) at \(info.origin).", type: "[Tunnel]")
+
+        switch info.ceremonyType {
+        case "login":
+            guard info.c1 != nil, info.c2 != nil, let matchCode = info.matchCode else {
+                errorMessage = "Login session is missing challenge data. Start again in the browser."
+                currentScreen = .connect
+                tunnelClient.disconnect()
+                return
+            }
+            matchOptions = Self.makeMatchOptions(correctCode: matchCode)
+            selectedMatchCode = nil
+            currentScreen = .approve
+        case "register", "recover":
+            guard info.enrollmentChallenge != nil else {
+                errorMessage = "Enrollment session is missing its challenge. Start again in the browser."
+                currentScreen = .connect
+                tunnelClient.disconnect()
+                return
+            }
+            currentScreen = .enroll
+        default:
+            errorMessage = "Unknown ceremony type: \(info.ceremonyType)"
+            currentScreen = .connect
+            tunnelClient.disconnect()
+        }
+    }
+
+    /// The correct 2-digit code plus two distinct decoys, shuffled. The user
+    /// must pick the number shown in the browser; the selection is sent to
+    /// the server, which is the authority on whether it matches.
+    static func makeMatchOptions(correctCode: String) -> [String] {
+        var options: Set<String> = [correctCode]
+        while options.count < 3 {
+            options.insert(String(format: "%02d", Int.random(in: 0...99)))
+        }
+        return Array(options).shuffled()
+    }
+
+    // MARK: - Enrollment (register / recover)
+
+    private func enrollDevice() async {
+        guard let info = sessionInfo, let enrollmentChallenge = info.enrollmentChallenge else { return }
+        isWorking = true
+        errorMessage = ""
+        defer { isWorking = false }
+
+        do {
+            try await authenticateWithBiometrics(reason: "Bind this phone as the authorized device for \(info.username)")
+
+            let devicePublicKey = try DeviceKeyManager.shared.publicKeySPKIBase64URL()
+            log("Secure Enclave device key ready.", type: "[Enroll]")
+
+            let attestation = try await AppAttestManager.shared.attestForEnrollment(
+                enrollmentChallengeHex: enrollmentChallenge
+            )
+            log("App Attest attestation generated.", type: "[Enroll]")
+
+            let payload: [String: Any] = [
+                "v": 1,
+                "event": "device-enroll",
+                "sessionId": sessionId,
+                "platform": "ios",
+                "devicePublicKey": devicePublicKey,
+                "name": UIDevice.current.name,
+                "model": Self.deviceModelIdentifier(),
+                "attestationType": "app-attest",
+                "securityLevel": "secure-enclave",
+                "attestation": [
+                    "keyId": attestation.keyId,
+                    "attestationObject": attestation.attestationObjectBase64
+                ]
+            ]
+            guard tunnelClient.sendJSON(payload) else {
+                throw NSError(domain: "AuthenticatorApp", code: -1,
+                              userInfo: [NSLocalizedDescriptionKey: "Could not encode the enrollment message."])
+            }
+            statusMessage = "Binding sent. Complete the passkey step in the browser; the recovery code is shown there."
+            currentScreen = .sent
+            log("device-enroll sent.", type: "[Enroll]")
+        } catch {
+            errorMessage = error.localizedDescription
+            log("Enrollment failed: \(error.localizedDescription)", type: "[Error]")
+        }
+    }
+
+    // MARK: - Login approval
+
+    private func approveLogin() async {
+        guard let info = sessionInfo,
+              let c1 = info.c1, let c2 = info.c2,
+              let selectedMatchCode else { return }
+        isWorking = true
+        errorMessage = ""
+        defer { isWorking = false }
+
+        do {
+            let timestamp = Int(Date().timeIntervalSince1970)
+            let preimage = DeviceKeyManager.approvalPreimage(
+                c1: c1, c2: c2, sessionId: sessionId,
+                origin: info.origin, timestamp: timestamp
+            )
+            // Signing presents the Face ID prompt (biometryCurrentSet access
+            // control on the Secure Enclave key).
+            let (rawSignature, digest) = try DeviceKeyManager.shared.signApproval(
+                preimage: preimage,
+                reason: "Approve login to \(info.origin) as \(info.username)"
+            )
+            log("Device approval signed.", type: "[Auth]")
+
+            let assertion = try await AppAttestManager.shared.assertion(clientDataHash: digest)
+            log("App Attest assertion generated.", type: "[Auth]")
+
+            var payload: [String: Any] = [
+                "v": 1,
+                "event": "device-approval",
+                "sessionId": sessionId,
+                "platform": "ios",
+                "timestamp": timestamp,
+                "matchCode": selectedMatchCode,
+                "signature": DeviceKeyManager.base64URLEncode(rawSignature),
+                "attestationAssertion": [
+                    "assertionObject": assertion.assertionObjectBase64,
+                    "clientDataHash": assertion.clientDataHashBase64URL
+                ]
+            ]
+            if let deviceId = AppAttestManager.shared.deviceId {
+                payload["deviceId"] = deviceId
+            }
+            guard tunnelClient.sendJSON(payload) else {
+                throw NSError(domain: "AuthenticatorApp", code: -2,
+                              userInfo: [NSLocalizedDescriptionKey: "Could not encode the approval message."])
+            }
+            statusMessage = "Approval sent. Check the browser for the login result."
+            currentScreen = .sent
+            log("device-approval sent.", type: "[Auth]")
+        } catch {
+            errorMessage = error.localizedDescription
+            log("Approval failed: \(error.localizedDescription)", type: "[Error]")
+        }
+    }
+
+    private func authenticateWithBiometrics(reason: String) async throws {
         let context = LAContext()
-        var error: NSError?
-        
-        log("Triggering LocalAuthentication FaceID prompt...", type: "[Bio]")
-        
-        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
-            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "Confirm passkey signature") { success, authenticationError in
-                DispatchQueue.main.async {
-                    if success {
-                        self.log("FaceID authorized.", type: "[Bio]")
-                        self.executeSignatureAndRespond()
-                    } else {
-                        self.log("FaceID verification failed.", type: "[Bio]")
-                    }
+        var evaluationError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &evaluationError) else {
+            throw evaluationError ?? NSError(
+                domain: "AuthenticatorApp", code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "Face ID / Touch ID is not available or not enrolled on this phone."]
+            )
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
+                if success {
+                    continuation.resume()
+                } else {
+                    continuation.resume(throwing: error ?? NSError(
+                        domain: "AuthenticatorApp", code: -4,
+                        userInfo: [NSLocalizedDescriptionKey: "Biometric authentication was cancelled or failed."]
+                    ))
                 }
             }
-        } else {
-            // Fallback for Simulator without FaceID enrolled
-            log("Biometric hardware absent (Simulator). Simulating FaceID delay...", type: "[Bio]")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                self.log("Simulated FaceID authorized.", type: "[Bio]")
-                self.executeSignatureAndRespond()
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func deviceModelIdentifier() -> String {
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let mirror = Mirror(reflecting: systemInfo.machine)
+        let identifier = mirror.children.reduce(into: "") { result, element in
+            if let value = element.value as? Int8, value != 0 {
+                result.append(Character(UnicodeScalar(UInt8(value))))
             }
         }
-    }
-
-    private func executeSignatureAndRespond() {
-        log("Signing challenge using Private Key...", type: "[Crypto]")
-        
-        var keyIdHex = ""
-        if ceremonyType == "registration" {
-            // Generate a fresh key pair for registration
-            if let keys = cryptoManager.generateKeyPair(username: username) {
-                keyIdHex = String(keys.publicKeyHex.prefix(16)).lowercased()
-            } else {
-                keyIdHex = "mock-keyid-hex"
-            }
-        } else {
-            // Use activeKeyIdHex from lookup
-            keyIdHex = activeKeyIdHex.isEmpty ? "mock-keyid-hex" : activeKeyIdHex
-        }
-        
-        let keyId = Data(keyIdHex.utf8)
-        let keyIdB64Url = base64UrlEncode(keyId)
-
-        // Monotonic Signature Counter logic
-        let counter: UInt32
-        let counterKey = "passkey_counter_\(username)"
-        if ceremonyType == "registration" {
-            UserDefaults.standard.set(1, forKey: counterKey)
-            counter = 1
-            log("Registering passkey. Signature counter reset to 1.", type: "[Crypto]")
-        } else {
-            var savedCounter = UserDefaults.standard.integer(forKey: counterKey)
-            if savedCounter == 0 {
-                savedCounter = UserDefaults.standard.integer(forKey: "passkey_counter")
-            }
-            let nextCounter = (savedCounter == 0 ? 1 : savedCounter) + 1
-            UserDefaults.standard.set(nextCounter, forKey: counterKey)
-            counter = UInt32(nextCounter)
-            log("Authenticating. Incrementing signature counter to \(counter).", type: "[Crypto]")
-        }
-
-        // Mock WebAuthn assertion signature
-        let clientDataJSONObj: [String: Any] = [
-            "type": ceremonyType == "registration" ? "webauthn.create" : "webauthn.get",
-            "challenge": fidoChallenge,
-            "origin": "http://\(hostIp):\(port)",
-            "crossOrigin": false
-        ]
-        
-        guard let clientDataJSONData = try? JSONSerialization.data(withJSONObject: clientDataJSONObj) else {
-            return
-        }
-        let clientDataJSONB64Url = base64UrlEncode(clientDataJSONData)
-        
-        var responseObj: [String: Any] = [:]
-        
-        if ceremonyType == "registration" {
-            // Construct mock registration response
-            // SimpleWebAuthn requires credentialID and public key bytes inside attestationObject
-            let mockCoords = cryptoManager.getPublicKeyCoordinates(username: username) ?? (x: Data(repeating: 0, count: 32), y: Data(repeating: 0, count: 32))
-            let cosePublicKey = serializeToCose(x: mockCoords.x, y: mockCoords.y)
-            let authData = buildAuthData(rpID: fidoRpId, keyId: Data(keyIdHex.utf8), coseKey: cosePublicKey, counter: counter)
-            let attestationObj = buildAttestationObject(authData: authData)
-            
-            responseObj = [
-                "id": keyIdB64Url,
-                "rawId": keyIdB64Url,
-                "type": "public-key",
-                "response": [
-                    "clientDataJSON": clientDataJSONB64Url,
-                    "attestationObject": attestationObj,
-                    "transports": ["hybrid"]
-                ]
-            ]
-        } else {
-            // Construct mock assertion response
-            let authData = buildAuthDataForAssertion(rpID: fidoRpId, counter: counter)
-            
-            // Build signature input = authData + SHA-256(clientDataJSON)
-            let clientDataHash = SHA256.hash(data: clientDataJSONData)
-            var signatureInput = Data()
-            signatureInput.append(authData)
-            signatureInput.append(Data(clientDataHash))
-            
-            let signature: Data
-            if let pKeyData = activePrivateKeyData {
-                signature = cryptoManager.sign(challengeData: signatureInput, privateKeyData: pKeyData) ?? Data(repeating: 0, count: 64)
-            } else {
-                signature = cryptoManager.sign(challengeData: signatureInput, username: username) ?? Data(repeating: 0, count: 64)
-            }
-            
-            responseObj = [
-                "id": keyIdB64Url,
-                "rawId": keyIdB64Url,
-                "type": "public-key",
-                "response": [
-                    "clientDataJSON": clientDataJSONB64Url,
-                    "authenticatorData": base64UrlEncode(authData),
-                    "signature": base64UrlEncode(signature),
-                    "userHandle": base64UrlEncode(username.data(using: .utf8)!)
-                ]
-            ]
-        }
-        
-        guard let finalResponseData = try? JSONSerialization.data(withJSONObject: responseObj),
-              let finalResponseStr = String(data: finalResponseData, encoding: .utf8) else {
-            return
-        }
-        
-        // Encrypt final payload
-        if let encryptedPayload = cryptoManager.encrypt(plaintext: finalResponseStr, pskHex: psk),
-           let payloadData = try? JSONEncoder().encode(encryptedPayload),
-           let payloadStr = String(data: payloadData, encoding: .utf8) {
-            
-            log("Sending encrypted signature response to browser...", type: "[Tunnel]")
-            tunnelClient.sendMessage(text: payloadStr)
-            
-            currentScreen = .success
-        }
-    }
-
-    // --- Cryptographic and CBOR formatting utilities ---
-
-    private func serializeToCose(x: Data, y: Data) -> Data {
-        var cose = Data()
-        cose.append(0xa5) // map of 5 items
-        
-        cose.append(contentsOf: [0x01, 0x02]) // 1 (kty) -> 2 (EC2)
-        cose.append(contentsOf: [0x03, 0x26]) // 3 (alg) -> -7 (ES256)
-        cose.append(contentsOf: [0x20, 0x01]) // -1 (crv) -> 1 (P-256)
-        
-        cose.append(0x21) // -2 (X)
-        cose.append(0x58) // byte string
-        cose.append(0x20) // 32 bytes length
-        cose.append(x)
-        
-        cose.append(0x22) // -3 (Y)
-        cose.append(0x58) // byte string
-        cose.append(0x20) // 32 bytes length
-        cose.append(y)
-        
-        return cose
-    }
-
-    private func uint32ToData(_ value: UInt32) -> Data {
-        var bigEndian = value.bigEndian
-        return Data(bytes: &bigEndian, count: 4)
-    }
-
-    private func buildAuthData(rpID: String, keyId: Data, coseKey: Data, counter: UInt32) -> Data {
-        var authData = Data()
-        
-        // rpIdHash
-        let rpIdData = Data(rpID.utf8)
-        let hash = SHA256.hash(data: rpIdData)
-        authData.append(Data(hash))
-        
-        // flags
-        authData.append(0x45) // UP + UV + AT
-        
-        // counter
-        authData.append(uint32ToData(counter))
-        
-        // aaguid (16 bytes zeros)
-        authData.append(Data(repeating: 0, count: 16))
-        
-        // credIdLen (2 bytes)
-        var count = UInt16(keyId.count).bigEndian
-        authData.append(Data(bytes: &count, count: 2))
-        
-        // credId
-        authData.append(keyId)
-        
-        // public key
-        authData.append(coseKey)
-        
-        return authData
-    }
-
-    private func buildAttestationObject(authData: Data) -> String {
-        var attObj = Data()
-        attObj.append(0xa3) // map of 3 items
-        
-        // "fmt" -> "none"
-        attObj.append(0x63)
-        attObj.append(Data("fmt".utf8))
-        attObj.append(0x64)
-        attObj.append(Data("none".utf8))
-        
-        // "attStmt" -> {}
-        attObj.append(0x67)
-        attObj.append(Data("attStmt".utf8))
-        attObj.append(0xa0)
-        
-        // "authData" -> authData bytes
-        attObj.append(0x68)
-        attObj.append(Data("authData".utf8))
-        
-        let len = authData.count
-        if len < 24 {
-            attObj.append(UInt8(0x40 + len))
-        } else if len < 256 {
-            attObj.append(contentsOf: [0x58, UInt8(len)])
-        } else {
-            attObj.append(0x59)
-            var bigLen = UInt16(len).bigEndian
-            attObj.append(Data(bytes: &bigLen, count: 2))
-        }
-        
-        attObj.append(authData)
-        return base64UrlEncode(attObj)
-    }
-
-    private func buildAuthDataForAssertion(rpID: String, counter: UInt32) -> Data {
-        var authData = Data()
-        let rpIdData = Data(rpID.utf8)
-        let hash = SHA256.hash(data: rpIdData)
-        authData.append(Data(hash))
-        authData.append(0x05) // UP + UV
-        authData.append(uint32ToData(counter))
-        return authData
-    }
-
-    // --- Base64url and Log helpers ---
-
-    private func base64UrlEncode(_ data: Data) -> String {
-        return data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-
-    private func sendPayloadOverTunnel(event: String, text: String) {
-        if let enc = cryptoManager.encrypt(plaintext: text, pskHex: psk),
-           let json = try? JSONEncoder().encode(enc),
-           let jsonStr = String(data: json, encoding: .utf8) {
-            tunnelClient.sendMessage(text: jsonStr)
-        }
+        return identifier.isEmpty ? UIDevice.current.model : identifier
     }
 
     private func reset() {
         tunnelClient.disconnect()
-        bleAdvertiser.stopAdvertising()
         sessionId = ""
         psk = ""
+        hostIp = ""
+        port = ""
+        username = ""
+        ceremonyType = "login"
         manualToken = ""
         errorMessage = ""
-        isProximityVerified = false
-        verificationCode = "----"
+        statusMessage = ""
+        sessionInfo = nil
+        matchOptions = []
+        selectedMatchCode = nil
+        outcomeConfirmed = false
+        isWorking = false
         currentScreen = .connect
     }
 
@@ -913,20 +834,9 @@ class TunnelCoordinator: TunnelClientDelegate {
     var onDisconnect: (() -> Void)?
     var onMessage: ((String) -> Void)?
     var onError: ((Error) -> Void)?
-    
-    func tunnelClientDidConnect() {
-        onConnect?()
-    }
-    
-    func tunnelClientDidDisconnect() {
-        onDisconnect?()
-    }
-    
-    func tunnelClientDidReceiveMessage(text: String) {
-        onMessage?(text)
-    }
-    
-    func tunnelClientDidEncounterError(error: Error) {
-        onError?(error)
-    }
+
+    func tunnelClientDidConnect() { onConnect?() }
+    func tunnelClientDidDisconnect() { onDisconnect?() }
+    func tunnelClientDidReceiveMessage(text: String) { onMessage?(text) }
+    func tunnelClientDidEncounterError(error: Error) { onError?(error) }
 }

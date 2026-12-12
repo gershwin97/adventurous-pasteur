@@ -1,5 +1,14 @@
 # FIDO CTAP2.1 Hybrid Passkey Authenticator: Technical Specification & Implementation Plan
 
+> **Superseded (2026-12-12):** This plan describes the original PoC,
+> including its custom BLE proximity check (iOS BLE advertiser + macOS
+> scanner spawned by the backend). The current design is
+> [docs/dual-signature-device-binding.md](docs/dual-signature-device-binding.md)
+> (synced passkey + unique authorized-device signature + system caBLE
+> proximity); the removed BLE code is archived in
+> [archive/ble-proximity/](archive/ble-proximity/README.md). BLE/proximity
+> references below are historical.
+
 This document serves as the master technical blueprint and implementation plan for the **Passkey Mobile Authenticator App** and its integration with a **Relying Party (RP) Browser App** and a **Node.js Backend & Tunnel Server**.
 
 ---

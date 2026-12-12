@@ -1,5 +1,14 @@
 # Walkthrough: FIDO CTAP2.1 Passkey Authenticator integration
 
+> **Superseded (2026-12-12):** This walkthrough describes the original PoC,
+> including its custom BLE proximity check. The current design is
+> [docs/dual-signature-device-binding.md](docs/dual-signature-device-binding.md)
+> (synced passkey + unique authorized-device signature + system caBLE
+> proximity). The custom BLE advertiser/scanner and the backend proximity
+> logic were removed and archived in
+> [archive/ble-proximity/](archive/ble-proximity/README.md); sections below
+> that mention BLE advertising/scanning are historical.
+
 This document outlines the codebase components, verification results, and step-by-step instructions to run and test the **FIDO CTAP2.1 Hybrid Passkey Authenticator Proof of Concept (PoC)**.
 
 ---
@@ -12,7 +21,7 @@ All directories and source code have been created in your workspace:
 *   [package.json](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/poc-stuck-backend/package.json): Defines dependencies including `@simplewebauthn/server` for WebAuthn, `ws` for WebSockets, and `jest` for tests.
 *   [server.js](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/poc-stuck-backend/server.js): Express web server & WebSocket signaling tunnel. Compiles the Swift scanner on boot and manages the child-process execution during login.
 *   [cryptoHelper.js](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/poc-stuck-backend/cryptoHelper.js): Symmetric encryption wrapper using node crypto's `aes-256-gcm` cipher.
-*   [ble_scanner.swift](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/poc-stuck-backend/ble_scanner.swift): macOS CoreBluetooth command-line scanner. It verifies Bluetooth permissions on startup, scans for FIDO advertisements on UUID `FFFD`, filters by the active session token hash, and prints RSSI to stdout.
+*   ~~ble_scanner.swift~~: macOS CoreBluetooth command-line scanner — **removed, archived at [archive/ble-proximity/ble_scanner.swift](archive/ble-proximity/ble_scanner.swift)** (see [archive README](archive/ble-proximity/README.md)).
 
 ### B. Relying Party Browser App (`/browser`)
 *   [index.html](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/browser/index.html): Premium dark-mode glassmorphism login portal. Features the QR Canvas, manual copy-paste token fields, sockets connection indicator dots, and a real-time console logger.
@@ -26,8 +35,8 @@ All directories and source code have been created in your workspace:
 
 ### D. Native iOS SwiftUI App (`/mobile/ios`)
 *   [ContentView.swift](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/mobile/ios/AuthenticatorApp/ContentView.swift): SwiftUI view displaying the token input, FaceID approval cards showing browser OS/IP/origin metadata, and execution relays.
-*   [CryptoManager.swift](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/mobile/ios/AuthenticatorApp/CryptoManager.swift): Swift module wrapping `CryptoKit` for ECDSA signing and AES-GCM encryption.
-*   [BLEAdvertiser.swift](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/mobile/ios/AuthenticatorApp/BLEAdvertiser.swift): Broadcaster using `CBPeripheralManager` to advertise Service UUID `0xFFFD` containing the truncated token hash in its payload.
+*   ~~CryptoManager.swift~~: legacy mocked-passkey/AES relay module — **removed** in the dual-signature redesign (the real passkey ceremony is the system hybrid flow; the app only signs the device approval).
+*   ~~BLEAdvertiser.swift~~: `CBPeripheralManager` broadcaster — **removed, archived at [archive/ble-proximity/BLEAdvertiser.swift](archive/ble-proximity/BLEAdvertiser.swift)**. The app now uses `DeviceKeyManager.swift` (Secure Enclave device key) and `AppAttestManager.swift` (App Attest) for the authorized-device approval; proximity is the system caBLE hybrid ceremony.
 *   [TunnelClient.swift](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/mobile/ios/AuthenticatorApp/TunnelClient.swift): WebSocket connection helper using native `URLSessionWebSocketTask` with automated ping/pong keepalive.
 *   [QRScannerView.swift](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/mobile/ios/AuthenticatorApp/QRScannerView.swift): UIKit bridge wrapping `AVCaptureSession` for camera feeds, with text fallback inside the simulator.
 *   [AuthenticatorApp.swift](file:///Users/gershwin/Documents/antigravity/adventurous-pasteur/mobile/ios/AuthenticatorApp/AuthenticatorApp.swift): Entry point struct.
@@ -177,7 +186,7 @@ This compiles the Swift scanner automatically and boots the Express/WebSocket se
 
 ---
 
-## 4. How to Test Physical BLE Scan Standalone (Host Mac + Phone)
+## 4. How to Test Physical BLE Scan Standalone (Host Mac + Phone) — superseded, see archive/ble-proximity/
 
 If you wish to verify real physical BLE advertising and scanning using your Mac's Bluetooth chip:
 
@@ -215,7 +224,7 @@ To resolve the error `Response counter value 2 was lower than expected 2` on con
 
 ---
 
-## 6. Parallel Proximity Check & Visual Verification Code
+## 6. Parallel Proximity Check & Visual Verification Code — superseded, see archive/ble-proximity/
 
 To provide a modern, premium, and highly transparent authentication ceremony, we restructured the proximity workflow and introduced matching codes:
 
@@ -267,7 +276,7 @@ To ensure the correct username is resolved and displayed on the approval card wi
 
 When running the native Swift and BLE advertiser codebase on a physical iOS device (such as `LIANG’s iPhone`), iOS sandboxing strictly requires usage descriptions and connection security declarations:
 1. **Camera Feed (`AVCaptureDevice`)**: Needed for scanning pairing QR codes.
-2. **Bluetooth Proximity Manager (`CBPeripheralManager`)**: Needed to advertise proximity for the hybrid passkey ceremony.
+2. ~~**Bluetooth Proximity Manager (`CBPeripheralManager`)**~~: no longer needed — the custom BLE advertiser was removed (archived in `archive/ble-proximity/`); proximity is performed by the system caBLE hybrid ceremony, which needs no app Bluetooth permission. The app now needs the App Attest entitlement instead.
 3. **Local Network Connection (`NSLocalNetworkUsageDescription`)**: Needed to communicate with the local pairing server over the Wi-Fi LAN.
 4. **App Transport Security (`NSAppTransportSecurity` / `NSAllowsArbitraryLoads`)**: Needed because the WebSocket connection is unencrypted (`ws://192.168.8.201:3000`), which iOS ATS blocks by default.
 5. **Face ID Biometric Access (`NSFaceIDUsageDescription`)**: Needed to authorize passkey signature authentication on the device.
@@ -302,12 +311,12 @@ Due to physical iOS device signing and keychain certificate validation rules, st
    * Locate the Developer App profile corresponding to your Apple ID.
    * Tap **Trust** and confirm.
 6. **Launch & Test**:
-    * Select permissions when iOS prompts you for **Camera** and **Bluetooth** access.
+    * Select permissions when iOS prompts you for **Camera** and **Face ID** access. (Bluetooth permission is no longer requested.)
     * Use the iPhone camera to scan the QR code generated on the relying party browser dashboard to complete end-to-end passkey ceremonies!
 
 ---
 
-## 9. CoreBluetooth Advertising Crash Fix (`-[CBUUID UTF8String]`)
+## 9. CoreBluetooth Advertising Crash Fix (`-[CBUUID UTF8String]`) — superseded, see archive/ble-proximity/
 
 When running on the physical iPhone, the app initially crashed with:
 ```
@@ -362,18 +371,20 @@ During the final physical device testing, we implemented the following enhanceme
 ### A. Swift Unused Compiler Warning Resolution
 * **The Fix**: Removed the unused local variable `clientDataJSONStr` inside the `ContentView.swift` WebAuthn assertion/registration mock signing code. This guarantees clean compilation on strict Xcode configurations.
 
-### B. Proximity Scan Timeout & Scanner Auto-Restart
+### B. Proximity Scan Timeout & Scanner Auto-Restart — superseded, see archive/ble-proximity/
 * **The Fix**: Previously, if the user took more than 10 seconds to scan the QR code, the Mac BLE scanner timed out and terminated before the phone connected and began advertising. We updated `server.js` to dynamically detect when the mobile WebSocket connects. If the browser is waiting for a proximity check, the server **automatically starts/restarts the physical BLE central scanner**, eliminating any 10-second timeout race condition.
 
-### C. Continuous RSSI Scanning & Real-Time Proximity Threshold
+### C. Continuous RSSI Scanning & Real-Time Proximity Threshold — superseded, see archive/ble-proximity/
 * **The Fix**: The Swift scanner (`ble_scanner.swift`) was modified to remove the immediate `exit(0)` on first discovery. It now streams discoveries continuously in real-time. This allows the server to dynamically monitor the signal strength (RSSI) as the user brings their phone closer to the Mac, triggering successful proximity verification the instant the signal meets the threshold (e.g. `>= -75 dBm`).
 
-### D. Authenticator Proximity Lock
+### D. Authenticator Proximity Lock — superseded, see archive/ble-proximity/
 * **The Fix**: Aligned the native SwiftUI **Approve FaceID** button behavior with the FIDO2 hybrid security specification. The button now starts in a disabled **"Waiting for Proximity..."** state and only becomes active and displays **"Approve FaceID"** once the CoreBluetooth connection verifies that the physical device is nearby.
 
 ---
 
 ## 12. iOS System AutoFill Passkey Extension Configuration
+
+> Note: `CredentialProviderExtension` is an AutoFill credential-provider extension, **not** a hybrid (caBLE) authenticator, and it is not part of the dual-signature flow or of the current Xcode target. The hybrid ceremony is performed by the system; the app provides the authorized-device signature.
 
 We have added the source files for a custom **iOS Credential Provider Extension** target to enable system-wide passkey autofill.
 

@@ -46,6 +46,19 @@ class TunnelClient: NSObject {
         isConnected = false
     }
 
+    /// Sends a protocol event as a JSON text frame (device-enroll /
+    /// device-approval per protocol contract v2).
+    @discardableResult
+    func sendJSON(_ object: [String: Any]) -> Bool {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object),
+              let text = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        sendMessage(text: text)
+        return true
+    }
+
     func sendMessage(text: String) {
         guard let task = webSocketTask else { return }
         let message = URLSessionWebSocketTask.Message.string(text)

@@ -3,15 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>NSCameraUsageDescription</key>
-	<string>This app requires camera access to scan QR codes for device pairing and authentication.</string>
-	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>This app requires Bluetooth access to perform proximity verification for secure passkey authentication.</string>
-	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>This app requires Bluetooth access to perform proximity verification for secure passkey authentication.</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>This app requires local network access to communicate with the local pairing and authentication server.</string>
+	<string>This app requires camera access to scan the session QR code shown in the browser.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>This app requires Face ID access to authenticate biometric approval prompts securely.</string>
+	<string>Face ID confirms that you, on this authorized device, approve binding this phone and each login.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>This app requires local network access to communicate with the pairing and authentication server on your network.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

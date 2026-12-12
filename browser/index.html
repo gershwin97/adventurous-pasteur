@@ -3,113 +3,147 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>FIDO Passkey RP Portal</title>
+  <title>Passkey + Authorized Device Sign-In</title>
   <link rel="stylesheet" href="style.css">
-  <!-- Load QRCode library locally to render dynamic QR Codes -->
+  <!-- QRCode library (kept) renders the session QR code for the phone app -->
   <script src="qrcode.min.js"></script>
 </head>
 <body>
   <div class="glass-bg"></div>
-  
+
   <main class="container">
-    <!-- Insecure Context Warning (Hidden by default) -->
-    <div id="secure-context-warning" class="error-text hidden" style="background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.3); color: #fef08a; text-align: left; margin-bottom: 20px; line-height: 1.5; font-size: 13px; padding: 14px; border-radius: 12px;">
-      <strong style="color: #f59e0b;">⚠️ Insecure Context Detected</strong><br>
-      Web Cryptography APIs are blocked on insecure origins (like LAN IP addresses accessed via HTTP). The app won't function under this URL.<br><br>
-      <strong>How to resolve:</strong><br>
-      1. Access this portal via <a href="http://127.0.0.1:3000" id="suggested-link" style="color: #818cf8; text-decoration: underline; font-weight: bold;">http://127.0.0.1:3000</a> (recommended).<br>
-      2. Inside the pairing screen, use the <strong>Network Connection IP</strong> dropdown to select your LAN IP (<span id="detected-lan-ip">192.168.8.201</span>) so the QR code generates correctly.<br>
-      3. If you must use this URL, enable Chrome's bypass flag:<br>
-      <code style="background: rgba(0,0,0,0.3); padding: 2px 6px; border-radius: 4px; font-family: monospace; font-size: 11px; display: block; margin: 6px 0; word-break: break-all;">chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>
-      add <code style="background: rgba(0,0,0,0.3); padding: 2px 6px; border-radius: 4px; font-family: monospace; font-size: 11px;" id="current-origin-bypass">http://192.168.8.201:3000</code> and select "Enabled".
+    <div id="secure-context-warning" class="error-text hidden" style="text-align:left;line-height:1.5;">
+      <strong>Secure context required.</strong>
+      Passkey ceremonies need HTTPS or <code>http://127.0.0.1</code> / <code>http://localhost</code>.
+      Open this page via a secure origin, then use the Network Connection IP selector on the
+      ceremony screen so the QR code points at an address your phone can reach.
     </div>
 
-    <!-- Login & Registration Card -->
+    <!-- Sign-in / registration / recovery entry -->
     <section id="auth-panel" class="card">
       <header class="card-header">
-        <h1 class="logo">FIDO2<span>Passkey</span></h1>
-        <p class="subtitle">Secure Passwordless Authentication Proof of Concept</p>
+        <h1 class="logo">Passkey<span>+Device</span></h1>
+        <p class="subtitle">
+          This computer only starts the request and shows the result.
+          Every authorization step happens on your phone: the passkey step
+          (cross-device, with the phone system's proximity check) and the
+          approval from your one authorized device.
+        </p>
       </header>
 
       <div class="form-group">
         <label for="username">Username</label>
         <div class="input-wrapper">
-          <input type="text" id="username" placeholder="e.g. alice, bob" autocomplete="username">
+          <input type="text" id="username" placeholder="e.g. alice" autocomplete="username">
           <span class="focus-border"></span>
         </div>
       </div>
 
       <div class="button-group">
-        <button id="btn-register" class="btn btn-secondary">Register Passkey</button>
-        <button id="btn-login" class="btn btn-primary">Login with Passkey</button>
+        <button id="btn-login" class="btn btn-primary">Sign in with phone passkey + device approval</button>
+        <button id="btn-register" class="btn btn-secondary">Register passkey + authorized device (paired)</button>
+        <button id="btn-show-recovery" class="btn btn-secondary">Lost your authorized device? Recover</button>
       </div>
-      
+
+      <div id="recovery-box" class="recovery-box hidden">
+        <p class="helper-text">
+          Enter the one-time recovery code you saved at registration. Recovery
+          re-registers a new passkey and a new authorized device as a pair;
+          the old pair is revoked when the new pair succeeds.
+        </p>
+        <div class="form-group">
+          <label for="recovery-code">Recovery code</label>
+          <div class="input-wrapper">
+            <input type="text" id="recovery-code" placeholder="Recovery code" autocomplete="off">
+            <span class="focus-border"></span>
+          </div>
+        </div>
+        <button id="btn-recover" class="btn btn-primary">Start recovery re-registration</button>
+      </div>
+
+      <p id="simulator-note" class="helper-text hidden"></p>
       <div id="auth-error" class="error-text hidden"></div>
+      <div id="auth-info" class="info-text hidden"></div>
     </section>
 
-    <!-- Active Authentication Ceremony Modal -->
+    <!-- Active ceremony: QR + match code + 3-stage status -->
     <section id="ceremony-panel" class="card hidden">
       <header class="card-header">
-        <h2 id="ceremony-title">Connecting Authenticator...</h2>
-        <p class="subtitle">Please scan the QR code using your mobile app</p>
+        <h2 id="ceremony-title">Waiting for your phone…</h2>
+        <p class="subtitle" id="ceremony-subtitle"></p>
       </header>
 
-      <div id="ip-select-wrapper" style="margin-bottom: 16px; display: flex; align-items: center; justify-content: center; gap: 8px;">
-        <span style="font-size: 11px; font-weight: bold; color: #888; text-transform: uppercase; letter-spacing: 0.05em;">Network Connection IP:</span>
-        <select id="ip-select" style="background: rgba(255,255,255,0.06); color: #fff; border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; padding: 4px 12px; font-size: 12px; font-family: monospace; outline: none; cursor: pointer;">
-        </select>
+      <ol class="stage-list">
+        <li class="stage" id="stage-passkey">
+          <span class="status-dot red"></span>
+          <div><strong>1. Passkey on phone</strong><span class="stage-detail">Not started</span></div>
+        </li>
+        <li class="stage" id="stage-device">
+          <span class="status-dot red"></span>
+          <div><strong>2. Authorized device</strong><span class="stage-detail">Waiting for the phone app</span></div>
+        </li>
+        <li class="stage" id="stage-result">
+          <span class="status-dot red"></span>
+          <div><strong>3. Result</strong><span class="stage-detail">Pending</span></div>
+        </li>
+      </ol>
+
+      <div id="match-code-box" class="match-code-box hidden">
+        <span class="match-code-label">Match code — select this number in the phone app</span>
+        <strong id="match-code">--</strong>
+      </div>
+
+      <div id="ip-select-wrapper" style="margin-bottom:16px;display:flex;align-items:center;justify-content:center;gap:8px;">
+        <span style="font-size:11px;font-weight:bold;color:#888;text-transform:uppercase;letter-spacing:0.05em;">Network Connection IP:</span>
+        <select id="ip-select" style="background:rgba(255,255,255,0.06);color:#fff;border:1px solid rgba(255,255,255,0.15);border-radius:6px;padding:4px 12px;font-size:12px;font-family:monospace;outline:none;cursor:pointer;"></select>
       </div>
 
       <div class="qr-container">
         <canvas id="qr-canvas"></canvas>
-        <div id="qr-loading" class="qr-loading">Generating secure session...</div>
+        <div id="qr-loading" class="qr-loading">Generating secure session…</div>
       </div>
+      <p class="helper-text" style="text-align:center;">
+        Scan this QR code with the phone app to bind / approve with your authorized device.
+        <span id="ceremony-expiry"></span>
+      </p>
 
       <div class="bypass-container">
-        <span class="bypass-label">Simulator Token Bypass:</span>
+        <span class="bypass-label">Session token (paste into the simulator, if enabled):</span>
         <div class="bypass-code-wrapper">
-          <code id="bypass-token">Generating...</code>
-          <button id="btn-copy-token" class="btn-copy" title="Copy Token">Copy</button>
+          <code id="session-token">Generating…</code>
+          <button id="btn-copy-token" class="btn-copy" title="Copy token">Copy</button>
         </div>
       </div>
 
-      <!-- Anti-Phishing Verification Code -->
-      <div class="verification-code-container" style="display: flex; justify-content: center; align-items: center; gap: 12px; margin-top: 12px; padding: 10px; background: rgba(255, 255, 255, 0.03); border-radius: 8px; border: 1px dashed rgba(255,255,255,0.1);">
-        <span style="font-size: 11px; font-weight: bold; color: #888; letter-spacing: 0.05em; text-transform: uppercase;">Matching Code:</span>
-        <strong id="verification-code" style="font-size: 18px; color: #2ecc71; font-family: monospace; letter-spacing: 2px;">----</strong>
-      </div>
+      <div id="ceremony-error" class="error-text hidden"></div>
 
-      <!-- Peer and BLE connection status indicators -->
-      <div class="status-grid">
-        <div class="status-item">
-          <span class="status-dot red" id="status-browser"></span>
-          <span class="status-label">Browser Client</span>
-        </div>
-        <div class="status-item">
-          <span class="status-dot red" id="status-mobile"></span>
-          <span class="status-label">Mobile Client</span>
-        </div>
-        <div class="status-item">
-          <span class="status-dot red" id="status-proximity"></span>
-          <span class="status-label" id="proximity-text">BLE Proximity</span>
-        </div>
-      </div>
-
-      <!-- Live Log Console -->
       <div class="console-wrapper">
-        <div class="console-header">
-          <span>Signaling & Cryptographic Log</span>
-          <span class="console-pulse"></span>
-        </div>
+        <div class="console-header"><span>Session log</span><span class="console-pulse"></span></div>
         <div id="console-logs" class="console-logs"></div>
       </div>
 
-      <div class="actions">
-        <button id="btn-cancel" class="btn btn-danger">Cancel Ceremony</button>
+      <div class="actions button-group">
+        <button id="btn-passkey-step" class="btn btn-primary">Start passkey step on phone</button>
+        <button id="btn-cancel" class="btn btn-danger">Cancel</button>
       </div>
     </section>
 
-    <!-- Post-Login Welcome Dashboard -->
+    <!-- Recovery code issued after paired registration / recovery -->
+    <section id="recovery-code-panel" class="card hidden">
+      <header class="card-header">
+        <h2>Save your recovery code</h2>
+        <p class="subtitle">
+          This one-time code is shown only now. Store it offline — it is the
+          way to re-register a new passkey + authorized device pair if you
+          lose your authorized device.
+        </p>
+      </header>
+      <div class="recovery-code-display"><code id="recovery-code-value"></code></div>
+      <button id="btn-copy-recovery" class="btn btn-secondary">Copy recovery code</button>
+      <button id="btn-recovery-saved" class="btn btn-primary" style="margin-top:12px;">I saved it — continue</button>
+    </section>
+
+    <!-- Signed-in dashboard -->
     <section id="dashboard-panel" class="card hidden">
       <header class="card-header">
         <div class="success-icon-wrapper">
@@ -118,31 +152,29 @@
             <path class="checkmark__check" fill="none" d="M14.1 27.2l7.1 7.2 16.7-16.8"/>
           </svg>
         </div>
-        <h1 class="logo">Welcome back, <span id="user-display">User</span>!</h1>
-        <p class="subtitle">You have successfully authenticated using FIDO2 / CTAP2.1 Hybrid Proximity</p>
+        <h1 class="logo">Welcome, <span id="user-display">User</span></h1>
+        <p class="subtitle">Signed in with a phone passkey plus your authorized device's approval.</p>
       </header>
 
       <div class="dashboard-details">
-        <h3>Cryptographic Evidence</h3>
+        <h3>Session</h3>
+        <div id="me-details"></div>
         <div class="detail-row">
-          <span class="detail-label">Verification Type:</span>
-          <span class="detail-val highlight">Asymmetric Keypair (ECDSA ES256)</span>
+          <span class="detail-label">Authorization:</span>
+          <span class="detail-val">Passkey + authorized-device signature (both on phone)</span>
         </div>
         <div class="detail-row">
-          <span class="detail-label">BLE Proximity:</span>
-          <span class="detail-val text-success">Verified (RSSI Signal >= -75 dBm)</span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Transport Channel:</span>
-          <span class="detail-val">WebSocket (E2E Encrypted AES-256-GCM)</span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Relying Party:</span>
-          <span class="detail-val" id="rp-display">localhost</span>
+          <span class="detail-label">Relying party:</span>
+          <span class="detail-val" id="rp-display"></span>
         </div>
       </div>
 
-      <button id="btn-logout" class="btn btn-secondary">Logout</button>
+      <div id="dashboard-error" class="error-text hidden"></div>
+      <div class="button-group">
+        <button id="btn-recover-signed-in" class="btn btn-secondary">Re-register passkey + device pair</button>
+        <button id="btn-revoke" class="btn btn-danger">Revoke authorized device + paired passkey</button>
+        <button id="btn-logout" class="btn btn-secondary">Log out</button>
+      </div>
     </section>
   </main>
   <script src="app.js"></script>
