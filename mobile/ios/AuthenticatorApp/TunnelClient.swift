@@ -42,6 +42,7 @@ class TunnelClient: NSObject {
     func disconnect() {
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
+        urlSession?.invalidateAndCancel()
         urlSession = nil
         isConnected = false
     }

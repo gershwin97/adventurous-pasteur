@@ -149,6 +149,12 @@ final class DeviceKeyManager {
         var generationError: Unmanaged<CFError>?
         guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &generationError) else {
             let status = generationError.map { CFErrorGetCode($0.takeRetainedValue()) } ?? -1
+            // A key already exists under this tag (e.g. reference lookup
+            // failed transiently): reuse it instead of failing enrollment.
+            if status == Int(errSecDuplicateItem),
+               let existing = try? privateKeyReference(authenticationContext: nil) {
+                return existing
+            }
             throw DeviceKeyError.keyGenerationFailed(OSStatus(status))
         }
         return privateKey

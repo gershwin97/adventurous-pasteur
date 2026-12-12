@@ -589,6 +589,7 @@ struct ContentView: View {
             if currentScreen == .sent {
                 statusMessage = "The server rejected this ceremony."
             } else {
+                tunnelClient.disconnect()
                 currentScreen = .connect
             }
         default:
